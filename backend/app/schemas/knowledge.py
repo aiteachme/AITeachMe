@@ -14,6 +14,7 @@ class DocGenBuildRequest(BaseModel):
     """Trigger knowledge-doc generation."""
 
     image_understanding_enabled: bool | None = Field(default=None, description="Use the independent multimodal docs lane; omitted uses the saved course preference.")
+    resume_build: bool = Field(default=False, description="Continue the interrupted build using its saved completed work.")
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -219,6 +220,7 @@ class DocGenBuildData(BaseModel):
     """Knowledge docs build response data."""
 
     image_understanding_enabled: bool = Field(default=False, description="Effective image-understanding mode frozen for this build.")
+    resume_checkpoint_id: str | None = Field(default=None, description="Checkpoint lineage for this build, if storage is available.")
 
     accepted_file_ids: list[str] = Field(default_factory=list, description="Accepted ready raw file IDs.")
     prompt: str | None = Field(
@@ -396,6 +398,7 @@ class KnowledgeBuildStatusResponse(BaseModel):
     """Minimal runtime metadata exposed to clients for docs polling."""
 
     image_understanding_enabled: bool = False
+    resume_available: bool = Field(default=False, description="Whether this build has a saved continuation record.")
 
     status: str = Field(description="idle / accepted / running / publishing / completed / failed / cancelled")
     requested_at: datetime = Field(description="Build request timestamp.")

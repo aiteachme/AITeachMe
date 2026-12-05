@@ -42,6 +42,38 @@ def test_prefetch_default_consume_window_covers_all_section_attempts() -> None:
     assert prefetch._PREFETCH_CONSUME_GRACE_S > minimum_retry_window
 
 
+@pytest.mark.parametrize("failure_stage", ["snapshot", "task"])
+def test_prefetch_start_failure_does_not_leave_a_running_cache(monkeypatch, failure_stage: str) -> None:
+    key = ("course_start_failure", "build_start_failure")
+    previous = prefetch._PrefetchCache(course_id=key[0], build_session_id=key[1], status="completed")
+    with prefetch._LOCK:
+        prefetch._CACHES[key] = previous
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("prefetch setup failed")
+
+    monkeypatch.setattr(prefetch, "get_settings", lambda: SimpleNamespace(knowledge_graph=SimpleNamespace(
+        sync_after_docgen=True, prefetch_during_docgen=True, prefetch_concurrency=1,
+    )))
+    monkeypatch.setattr(prefetch, "_prefetch_markdown", lambda chapters: "# 课程\n\n正文")
+    monkeypatch.setattr(prefetch, "capture_llm_runtime_snapshot", fail if failure_stage == "snapshot" else lambda: object())
+    monkeypatch.setattr(prefetch, "capture_langsmith_parent_headers", lambda: {})
+    monkeypatch.setattr(prefetch, "_structured_context", lambda **kwargs: {})
+    monkeypatch.setattr(prefetch, "_graph_llm_concurrency_cap", lambda: 1)
+    if failure_stage == "task":
+        monkeypatch.setattr(prefetch.asyncio, "create_task", fail)
+    try:
+        with pytest.raises(RuntimeError, match="prefetch setup failed"):
+            prefetch.start_docgen_kg_prefetch(
+                course_id=key[0], build_session_id=key[1], chapters=[{"markdown": "正文"}],
+            )
+        with prefetch._LOCK:
+            assert prefetch._CACHES.get(key) is (previous if failure_stage == "snapshot" else None)
+    finally:
+        with prefetch._LOCK:
+            prefetch._CACHES.pop(key, None)
+
+
 @pytest.mark.anyio
 async def test_consume_docgen_kg_prefetch_cancels_unfinished_sidecar() -> None:
     key = ("course_prefetch_test", "build_prefetch_test")

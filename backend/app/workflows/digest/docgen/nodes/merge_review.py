@@ -14,8 +14,7 @@ from app.shared.infra.knowledge.build_store import (
 )
 from app.utils.time import utcnow
 from app.shared.infra.workflow.context import WorkflowContext
-from app.workflows.digest.docgen.lib.models import ChapterGenerationTask, EnhancedChapterDraft, MergeReviewIssue, ReviewAction
-from app.workflows.digest.docgen.lib.quantity_contracts import ChapterQuantityContractError
+from app.workflows.digest.docgen.lib.models import ChapterGenerationTask, EnhancedChapterDraft, ReviewAction
 from app.workflows.digest.docgen.lib.publish import build_merged_markdown
 from app.workflows.digest.docgen.lib.quality import build_merge_review_report
 from app.workflows.digest.docgen.nodes.common import publish_docgen_progress
@@ -129,6 +128,12 @@ def build_merge_review_node(*, context: WorkflowContext):
         )
         if not enhanced:
             return {"error": "没有可发布的增强章节。"}
+        empty_chapters = [
+            chapter.chapter_index for chapter in enhanced
+            if not re.sub(r"(?m)^\s*#{1,6}\s+.*$", "", chapter.markdown).strip()
+        ]
+        if empty_chapters:
+            return {"error": "以下章节没有正文，请继续构建：" + "、".join(str(index) for index in empty_chapters)}
         expected_chapter_count = len(list(state.get("chapter_tasks") or []))
         review = build_merge_review_report(
             enhanced_chapters=enhanced,
@@ -164,6 +169,15 @@ def build_merge_review_node(*, context: WorkflowContext):
             task.chapter_index: task
             for task in (ChapterGenerationTask.model_validate(item) for item in state.get("chapter_tasks") or [])
         }
+        for issue in review.issues:
+            if issue.issue_type != "unresolved_review_error":
+                continue
+            for chapter in enhanced:
+                if issue.chapter_index and chapter.chapter_index != issue.chapter_index:
+                    continue
+                warning = "自动复核待确认：" + (issue.detail or "请核对本章内容。")[:240]
+                if warning not in chapter.quality_signals.warnings:
+                    chapter.quality_signals.warnings.append(warning)
         chapter_metadatas = []
         for chapter in enhanced:
             chapter_metadatas.append(
@@ -179,24 +193,11 @@ def build_merge_review_node(*, context: WorkflowContext):
             )
         cover_artifact = dict(state.get("cover_artifact") or {})
         cover_markdown = str(state.get("cover_markdown") or "").strip()
-        try:
-            merged_markdown = build_merged_markdown(
-                chapter_metadatas,
-                document_context=dict(state.get("document_context") or {}),
-                cover_markdown=cover_markdown,
-            )
-        except ChapterQuantityContractError as exc:
-            review.passed = False
-            review.decision = "fail"
-            review.issues.append(MergeReviewIssue(
-                severity="error", issue_type="explicit_quantity", detail=str(exc),
-                suggestion="最终 Markdown 格式化改变了数量合同，请修复对应章节后再发布。",
-            ))
-            return {
-                "error": "发布前检查未通过：" + str(exc),
-                "merge_review_report": review.model_dump(mode="json"),
-                "merge_review_ms": int((perf_counter() - started_at) * 1000),
-            }
+        merged_markdown = build_merged_markdown(
+            chapter_metadatas,
+            document_context=dict(state.get("document_context") or {}),
+            cover_markdown=cover_markdown,
+        )
         elapsed_ms = int((perf_counter() - started_at) * 1000)
         update_knowledge_build_status(
             state["course_id"],

@@ -944,6 +944,15 @@ export function CourseSharePage() {
     },
     onSuccess: async (data) => {
       await queryClient.invalidateQueries({ queryKey: ["courses"] });
+      const warnings = (data.warnings ?? []).map((item) => item.trim()).filter(Boolean);
+      if (warnings.length) {
+        toast({
+          title: "保存成功，有提示",
+          description: warnings.join("\n"),
+          variant: "warning",
+          duration: warnings.length > 3 ? 0 : 12000,
+        });
+      }
       navigate(buildCoursePath(data.course_id, "knowledge-docs"));
     },
   });

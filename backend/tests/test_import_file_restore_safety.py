@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from base64 import b64decode
 import json
 from pathlib import Path
 import socket
@@ -18,6 +19,7 @@ from app.workflows.support.export_import import imports as import_module
 
 COURSE_ID = "course_restore12345"
 USER_ID = "restore-user"
+DIAGRAM_PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
 
 
 @pytest.fixture(autouse=True)
@@ -63,6 +65,9 @@ class _MemoryStore:
         self.contents = dict.fromkeys(keys, b"existing content")
         self.writes: list[str] = []
 
+    def exists(self, key: str) -> bool:
+        return key in self.contents
+
     def write_bytes(self, key: str, content: bytes) -> None:
         self.contents[key] = content
         self.writes.append(key)
@@ -97,7 +102,7 @@ def test_import_restores_only_mapped_files_created_for_this_user_and_course(
     package_files = {
         tmp_path / "files" / "raw_files" / segment / "raw.md": b"imported raw",
         tmp_path / "files" / "raw_markdowns" / segment / "markdown.md": b"imported markdown",
-        tmp_path / "files" / "assets" / segment / "images" / "diagram.png": b"imported asset",
+        tmp_path / "files" / "assets" / segment / "images" / "diagram.png": DIAGRAM_PNG,
     }
     for path, content in package_files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -115,7 +120,7 @@ def test_import_restores_only_mapped_files_created_for_this_user_and_course(
     if scenario == "new_file":
         assert store.writes == [raw_key, markdown_key, asset_key]
         assert store.contents == {
-            raw_key: b"imported raw", markdown_key: b"imported markdown", asset_key: b"imported asset",
+            raw_key: b"imported raw", markdown_key: b"imported markdown", asset_key: DIAGRAM_PNG,
         }
     else:
         assert store.writes == []

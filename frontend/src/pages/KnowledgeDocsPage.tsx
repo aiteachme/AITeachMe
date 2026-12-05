@@ -41,6 +41,7 @@ import {
   useDocMarkdown,
 } from "../components/knowledge-docs";
 import { CourseGraphNotice, CourseVectorNotice } from "../components/knowledge-graph/CourseVectorNotice";
+import { FailedBuildPreview } from "../components/knowledge-docs/FailedBuildPreview";
 import { MarkdownViewer } from "../components/ui/MarkdownViewer";
 import { FloatingToolTrigger } from "../components/ui/FloatingToolTrigger";
 import { useToast } from "../components/ui/Toast";
@@ -2027,6 +2028,8 @@ function DocLoadErrorState({
   isPending = false,
   retryErrorMessage,
   secondaryAction,
+  tertiaryAction,
+  helperText,
 }: {
   message: string;
   onRetry: () => void;
@@ -2034,17 +2037,25 @@ function DocLoadErrorState({
   pendingLabel?: string;
   isPending?: boolean;
   retryErrorMessage?: string | null;
+  helperText?: string;
   secondaryAction?: {
     label: string;
     pendingLabel: string;
     onClick: () => void;
     isPending: boolean;
   };
+  tertiaryAction?: {
+    label: string;
+    pendingLabel: string;
+    onClick: () => void;
+    isPending: boolean;
+  };
 }) {
-  const hasPendingAction = isPending || Boolean(secondaryAction?.isPending);
+  const hasPendingAction = isPending || Boolean(secondaryAction?.isPending) || Boolean(tertiaryAction?.isPending);
   return (
     <section className="rounded-2xl border border-rose-200 bg-rose-50/60 px-5 py-5 dark:border-rose-500/30 dark:bg-rose-500/10">
-      <p className="text-sm text-rose-700 dark:text-rose-300">{message}</p>
+      <p role="alert" className="text-sm text-rose-700 dark:text-rose-300">{message}</p>
+      {helperText ? <p className="mt-2 text-xs text-rose-700 dark:text-rose-200">{helperText}</p> : null}
       {retryErrorMessage ? (
         <p role="alert" className="mt-2 text-xs text-rose-600 dark:text-rose-300">
           重试仍未成功：{retryErrorMessage}
@@ -2055,7 +2066,7 @@ function DocLoadErrorState({
           type="button"
           onClick={onRetry}
           disabled={hasPendingAction}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-rose-500/30 dark:bg-slate-950 dark:text-rose-300 dark:hover:bg-rose-500/10"
+          className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-rose-500 dark:hover:bg-rose-400"
         >
           <RefreshCw className={cn("h-3.5 w-3.5", isPending && "animate-spin")} />
           {isPending ? pendingLabel : actionLabel}
@@ -2065,10 +2076,21 @@ function DocLoadErrorState({
             type="button"
             onClick={secondaryAction.onClick}
             disabled={hasPendingAction}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-rose-500 dark:hover:bg-rose-400"
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-rose-500/30 dark:bg-slate-950 dark:text-rose-300 dark:hover:bg-rose-500/10"
           >
             <RefreshCw className={cn("h-3.5 w-3.5", secondaryAction.isPending && "animate-spin")} />
             {secondaryAction.isPending ? secondaryAction.pendingLabel : secondaryAction.label}
+          </button>
+        ) : null}
+        {tertiaryAction ? (
+          <button
+            type="button"
+            onClick={tertiaryAction.onClick}
+            disabled={hasPendingAction}
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-rose-500/30 dark:bg-slate-950 dark:text-rose-300"
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5", tertiaryAction.isPending && "animate-spin")} />
+            {tertiaryAction.isPending ? tertiaryAction.pendingLabel : tertiaryAction.label}
           </button>
         ) : null}
       </div>
@@ -2081,11 +2103,15 @@ function DocStaleBuildFailureNotice({
   onRetry,
   actionLabel,
   isPending,
+  onContinue,
+  isContinuing,
 }: {
   message: string;
   onRetry: () => void;
   actionLabel: string;
   isPending: boolean;
+  onContinue?: () => void;
+  isContinuing: boolean;
 }) {
   return (
     <div
@@ -2097,22 +2123,31 @@ function DocStaleBuildFailureNotice({
         <div className="min-w-0">
           <p className="text-sm font-semibold">本轮更新未完成，当前展示的是上一版本</p>
           <p className="mt-0.5 break-words text-xs leading-5 text-amber-800 dark:text-amber-200/90">{message}</p>
+          {onContinue ? <p className="mt-1 text-xs">继续尝试会尽量复用已保存的完整内容；重新构建会从头生成。</p> : null}
         </div>
       </div>
+      <div className="flex flex-wrap items-center gap-2">
+      {onContinue ? (
+        <button type="button" onClick={onContinue} disabled={isPending} aria-busy={isContinuing}
+          className="inline-flex h-11 items-center rounded-lg bg-amber-700 px-3 text-xs font-semibold text-white disabled:opacity-60 dark:bg-amber-500 dark:text-slate-950">
+          {isContinuing ? "正在继续构建" : "继续尝试"}
+        </button>
+      ) : null}
       <button
         type="button"
         onClick={onRetry}
         disabled={isPending}
         aria-busy={isPending}
-        className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 self-start rounded-lg border border-amber-300 bg-white px-3 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/30 disabled:cursor-not-allowed disabled:opacity-60 dark:border-amber-500/40 dark:bg-slate-950 dark:text-amber-100 dark:hover:bg-amber-500/10 sm:self-auto"
+        className="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 self-start rounded-lg border border-amber-300 bg-white px-3 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/30 disabled:cursor-not-allowed disabled:opacity-60 dark:border-amber-500/40 dark:bg-slate-950 dark:text-amber-100 dark:hover:bg-amber-500/10 sm:self-auto"
       >
         {isPending ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
         ) : (
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
         )}
-        {isPending ? "正在重新构建" : actionLabel}
+        {isPending && !isContinuing ? "正在重新构建" : actionLabel}
       </button>
+      </div>
     </div>
   );
 }
@@ -2936,8 +2971,11 @@ export function KnowledgeDocsPage() {
   });
 
   const failedBuildConfirmedPlanId = docMarkdownQuery.data?.build?.confirmed_plan_id?.trim() ?? "";
+  const canContinueFailedBuild = Boolean(
+    (docMarkdownQuery.data?.build as { resume_available?: boolean } | undefined)?.resume_available,
+  );
   const retryKnowledgeBuildMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (resumeBuild: boolean) => {
       if (!courseId) {
         throw new Error("缺少课程 ID，无法重新构建知识文档。");
       }
@@ -2950,12 +2988,13 @@ export function KnowledgeDocsPage() {
         data: {
           build_type: "docs",
           confirmed_plan_id: failedBuildConfirmedPlanId,
+          resume_build: resumeBuild,
         },
         timeout: LONG_RUNNING_API_TIMEOUT_MS,
       });
       return response.data;
     },
-    onSuccess: (data) => {
+    onSuccess: (data, resumeBuild) => {
       if (!courseId) return;
       void Promise.all([
         queryClient.invalidateQueries({ queryKey: buildKnowledgeBuildRuntimeQueryKey(courseId) }),
@@ -2979,14 +3018,14 @@ export function KnowledgeDocsPage() {
         { replace: true, state: null },
       );
       toast({
-        title: "已重新开始构建",
-        description: "将复用当前已确认方案，页面会继续显示构建进度。",
+        title: resumeBuild ? "已继续构建" : "已重新开始构建",
+        description: resumeBuild ? "将尽量复用已保存且仍匹配的完整阶段和章节。" : "将根据当前已确认方案从头构建。",
         variant: "success",
       });
     },
-    onError: (error) => {
+    onError: (error, resumeBuild) => {
       toast({
-        title: "重新构建启动失败",
+        title: resumeBuild ? "继续构建启动失败" : "重新构建启动失败",
         description: getApiErrorMessage(error, "请返回方案页检查当前方案后重试。"),
         variant: "error",
       });
@@ -2994,6 +3033,8 @@ export function KnowledgeDocsPage() {
   });
   const retryKnowledgeBuild = retryKnowledgeBuildMutation.mutate;
   const isRetryKnowledgeBuildPending = retryKnowledgeBuildMutation.isPending;
+  const isContinueBuildPending = isRetryKnowledgeBuildPending && retryKnowledgeBuildMutation.variables === true;
+  const isRebuildPending = isRetryKnowledgeBuildPending && retryKnowledgeBuildMutation.variables === false;
 
   const handleFailedBuildRetry = useCallback(() => {
     if (!courseId) return;
@@ -3001,8 +3042,9 @@ export function KnowledgeDocsPage() {
       navigate(buildCoursePath(courseId, "build"));
       return;
     }
-    retryKnowledgeBuild();
+    retryKnowledgeBuild(false);
   }, [courseId, failedBuildConfirmedPlanId, navigate, retryKnowledgeBuild]);
+  const handleFailedBuildContinue = useCallback(() => retryKnowledgeBuild(true), [retryKnowledgeBuild]);
 
   useEffect(() => {
     document.body.dataset.knowledgeGraphDrawerOpen = isGraphDrawerOpen ? "true" : "false";
@@ -7341,21 +7383,27 @@ export function KnowledgeDocsPage() {
           className="shrink-0 bg-white/92 backdrop-blur-md dark:bg-slate-900/92"
           href={courseId ? buildCoursePath(courseId, "nav") : undefined}
         />
-        <div className="relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden bg-white px-4 pt-16 dark:bg-slate-950">
-          <DocLoadErrorState
-            message={getApiErrorMessage(documentLoadError, "获取知识文档失败，请稍后重试。")}
-            onRetry={() => reloadDocumentMutation.mutate()}
-            isPending={reloadDocumentMutation.isPending}
-            retryErrorMessage={reloadDocumentMutation.error
-              ? getApiErrorMessage(reloadDocumentMutation.error, "请稍后再试，或重新构建课程。")
-              : null}
-            secondaryAction={isBuildFailure || getApiErrorCode(documentLoadError) === "PUBLISHED_DOCUMENT_STRUCTURE_INVALID" ? {
-              label: failedBuildConfirmedPlanId ? "重新构建" : "返回方案重新构建",
-              pendingLabel: "正在重新构建",
-              onClick: handleFailedBuildRetry,
-              isPending: isRetryKnowledgeBuildPending,
-            } : undefined}
-          />
+        <div className="relative flex min-h-0 w-full flex-1 items-start justify-center overflow-y-auto bg-white px-4 pt-16 dark:bg-slate-950">
+          <div className="w-full max-w-4xl space-y-4 pb-8">
+            <DocLoadErrorState
+              message={getApiErrorMessage(documentLoadError, "获取知识文档失败，请稍后重试。")}
+              onRetry={() => reloadDocumentMutation.mutate()}
+              isPending={reloadDocumentMutation.isPending}
+              retryErrorMessage={reloadDocumentMutation.error
+                ? getApiErrorMessage(reloadDocumentMutation.error, "请稍后再试，或重新构建课程。")
+                : null}
+              secondaryAction={isBuildFailure || getApiErrorCode(documentLoadError) === "PUBLISHED_DOCUMENT_STRUCTURE_INVALID" ? {
+                label: canContinueFailedBuild ? "继续尝试" : failedBuildConfirmedPlanId ? "重新构建" : "返回方案重新构建",
+                pendingLabel: canContinueFailedBuild ? "正在继续构建" : "正在重新构建",
+                onClick: canContinueFailedBuild ? handleFailedBuildContinue : handleFailedBuildRetry,
+                isPending: canContinueFailedBuild ? isContinueBuildPending : isRebuildPending,
+              } : undefined}
+              tertiaryAction={isBuildFailure && canContinueFailedBuild ? {
+                label: "重新构建", pendingLabel: "正在重新构建", onClick: handleFailedBuildRetry, isPending: isRebuildPending,
+              } : undefined}
+            />
+            {isBuildFailure ? <FailedBuildPreview previews={buildPreview?.chapter_previews} courseId={courseId} /> : null}
+          </div>
         </div>
       </div>
     );
@@ -7370,14 +7418,21 @@ export function KnowledgeDocsPage() {
           className="shrink-0 bg-white/92 backdrop-blur-md dark:bg-slate-900/92"
           href={courseId ? buildCoursePath(courseId, "nav") : undefined}
         />
-        <div className="relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden bg-white px-4 pt-16 dark:bg-slate-950">
-          <DocLoadErrorState
-            message={buildStatusText}
-            onRetry={handleFailedBuildRetry}
-            actionLabel={failedBuildConfirmedPlanId ? "重新构建" : "返回方案重新构建"}
-            pendingLabel="正在重新构建"
-            isPending={isRetryKnowledgeBuildPending}
-          />
+        <div className="relative flex min-h-0 w-full flex-1 items-start justify-center overflow-y-auto bg-white px-4 pt-16 dark:bg-slate-950">
+          <div className="w-full max-w-4xl space-y-4 pb-8">
+            <DocLoadErrorState
+              message={buildStatusText}
+              helperText={canContinueFailedBuild ? "继续尝试会尽量复用已保存的完整内容；重新构建会从头生成。" : undefined}
+              onRetry={canContinueFailedBuild ? handleFailedBuildContinue : handleFailedBuildRetry}
+              actionLabel={canContinueFailedBuild ? "继续尝试" : failedBuildConfirmedPlanId ? "重新构建" : "返回方案重新构建"}
+              pendingLabel={canContinueFailedBuild ? "正在继续构建" : "正在重新构建"}
+              isPending={canContinueFailedBuild ? isContinueBuildPending : isRebuildPending}
+              secondaryAction={canContinueFailedBuild ? {
+                label: "重新构建", pendingLabel: "正在重新构建", onClick: handleFailedBuildRetry, isPending: isRebuildPending,
+              } : undefined}
+            />
+            <FailedBuildPreview previews={buildPreview?.chapter_previews} courseId={courseId} />
+          </div>
         </div>
       </div>
     );
@@ -7619,10 +7674,13 @@ export function KnowledgeDocsPage() {
                         ? getApiErrorMessage(reloadDocumentMutation.error, "请稍后再试，或重新构建课程。")
                         : null}
                       secondaryAction={isBuildFailure || getApiErrorCode(documentLoadError) === "PUBLISHED_DOCUMENT_STRUCTURE_INVALID" ? {
-                        label: failedBuildConfirmedPlanId ? "重新构建" : "返回方案重新构建",
-                        pendingLabel: "正在重新构建",
-                        onClick: handleFailedBuildRetry,
-                        isPending: isRetryKnowledgeBuildPending,
+                        label: canContinueFailedBuild ? "继续尝试" : failedBuildConfirmedPlanId ? "重新构建" : "返回方案重新构建",
+                        pendingLabel: canContinueFailedBuild ? "正在继续构建" : "正在重新构建",
+                        onClick: canContinueFailedBuild ? handleFailedBuildContinue : handleFailedBuildRetry,
+                        isPending: canContinueFailedBuild ? isContinueBuildPending : isRebuildPending,
+                      } : undefined}
+                      tertiaryAction={isBuildFailure && canContinueFailedBuild ? {
+                        label: "重新构建", pendingLabel: "正在重新构建", onClick: handleFailedBuildRetry, isPending: isRebuildPending,
                       } : undefined}
                     />
                   ) : showDocLoadingState ? (
@@ -7644,24 +7702,36 @@ export function KnowledgeDocsPage() {
                       courseId={courseId}
                     />
                   ) : showDocBuildFailureState ? (
-                    <DocLoadErrorState
-                      message={buildStatusText}
-                      onRetry={handleFailedBuildRetry}
-                      actionLabel={failedBuildConfirmedPlanId ? "重新构建" : "返回方案重新构建"}
-                      pendingLabel="正在重新构建"
-                      isPending={isRetryKnowledgeBuildPending}
-                    />
+                    <>
+                      <DocLoadErrorState
+                        message={buildStatusText}
+                        helperText={canContinueFailedBuild ? "继续尝试会尽量复用已保存的完整内容；重新构建会从头生成。" : undefined}
+                        onRetry={canContinueFailedBuild ? handleFailedBuildContinue : handleFailedBuildRetry}
+                        actionLabel={canContinueFailedBuild ? "继续尝试" : failedBuildConfirmedPlanId ? "重新构建" : "返回方案重新构建"}
+                        pendingLabel={canContinueFailedBuild ? "正在继续构建" : "正在重新构建"}
+                        isPending={canContinueFailedBuild ? isContinueBuildPending : isRebuildPending}
+                        secondaryAction={canContinueFailedBuild ? {
+                          label: "重新构建", pendingLabel: "正在重新构建", onClick: handleFailedBuildRetry, isPending: isRebuildPending,
+                        } : undefined}
+                      />
+                      <FailedBuildPreview previews={buildPreview?.chapter_previews} courseId={courseId} />
+                    </>
                   ) : showDocEmptyState ? (
                     <DocEmptyState />
                   ) : (
                     <>
                       {hasRenderedMarkdown && isBuildFailure ? (
-                        <DocStaleBuildFailureNotice
-                          message={buildStatusText}
-                          onRetry={handleFailedBuildRetry}
-                          actionLabel={failedBuildConfirmedPlanId ? "重新构建" : "返回方案重新构建"}
-                          isPending={isRetryKnowledgeBuildPending}
-                        />
+                        <>
+                          <DocStaleBuildFailureNotice
+                            message={buildStatusText}
+                            onRetry={handleFailedBuildRetry}
+                            onContinue={canContinueFailedBuild ? handleFailedBuildContinue : undefined}
+                            isContinuing={isContinueBuildPending}
+                            actionLabel={failedBuildConfirmedPlanId ? "重新构建" : "返回方案重新构建"}
+                            isPending={isRetryKnowledgeBuildPending}
+                          />
+                          <FailedBuildPreview previews={buildPreview?.chapter_previews} courseId={courseId} />
+                        </>
                       ) : null}
                       {showDocUpdatingBanner && (
                         <DocUpdatingBanner

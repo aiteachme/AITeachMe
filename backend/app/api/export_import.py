@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path as FsPath
 
+import structlog
 from fastapi import APIRouter, Body, Depends, File, Form, Path as PathParam, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from sqlmodel import Session
@@ -29,6 +30,7 @@ from app.workflows.support.export_import import (
     import_course,
     list_available_courses,
     preview_export,
+    schedule_imported_embeddings_with_warnings,
     spawn_imported_embedding_rebuild_background,
 )
 from app.workflows.support.export_import.limits import (
@@ -39,6 +41,7 @@ from app.workflows.support.export_import.limits import (
 from app.workflows.support.courses import get_course_record
 
 router = APIRouter(prefix="/api/v1", tags=["export-import"])
+logger = structlog.get_logger()
 
 _SUPPORTED_IMPORT_SUFFIXES = {".atmx", ".zip"}
 
@@ -80,7 +83,7 @@ async def export_preview_api(
                 },
             },
         },
-        **build_error_responses([404, 500]),
+        **build_error_responses([404, 413, 500]),
     },
 )
 async def export_course_api(
@@ -137,15 +140,10 @@ async def import_uploaded_course_api(
             options=ImportOptions(new_course_name=new_course_name, rebuild_embeddings=False),
             user_id=user.user_id,
         )
-        if spawn_imported_embedding_rebuild_background(
-            getattr(request.app.state, "background_task_registry", None),
-            course_id=result.course_id,
-            imported_counts=result.imported_counts,
-        ):
-            result.warnings.append("课程已导入，检索索引正在后台准备，通常几秒内完成。")
+        _schedule_imported_embeddings(request, result)
         return ok_response(result)
     finally:
-        tmp_path.unlink(missing_ok=True)
+        _cleanup_import_file(tmp_path)
 
 
 # ---------------------------------------------------------------------------
@@ -194,20 +192,32 @@ async def import_demo_course_api(
             options=ImportOptions(new_course_name=new_course_name, rebuild_embeddings=False),
             user_id=user.user_id,
         )
-        if spawn_imported_embedding_rebuild_background(
-            getattr(request.app.state, "background_task_registry", None),
-            course_id=result.course_id,
-            imported_counts=result.imported_counts,
-        ):
-            result.warnings.append("课程已导入，检索索引正在后台准备，通常几秒内完成。")
+        _schedule_imported_embeddings(request, result)
         return ok_response(result)
     finally:
-        tmp_path.unlink(missing_ok=True)
+        _cleanup_import_file(tmp_path)
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _schedule_imported_embeddings(request: Request, result: ImportResultData) -> None:
+    """Report post-commit indexing failures without misreporting the import."""
+
+    schedule_imported_embeddings_with_warnings(
+        getattr(request.app.state, "background_task_registry", None),
+        result,
+        scheduler=spawn_imported_embedding_rebuild_background,
+    )
+
+
+def _cleanup_import_file(path: FsPath) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.exception("course_import_temp_cleanup_failed", path=str(path))
 
 
 def _cleanup_task(path: FsPath):

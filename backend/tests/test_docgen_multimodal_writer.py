@@ -10,12 +10,15 @@ import pytest
 from PIL import Image
 
 from app.shared.infra.execution import TracedExecutionContext, TracedExecutionResult
+from app.shared.infra.exceptions import LLMTimeoutError
 from app.shared.infra.observability.trace import sanitize_langsmith_value
 from app.shared.infra.workflow.context import WorkflowContext
 from app.shared.infra.workflow.events import InProcessEventBus
 from app.utils.time import utcnow
 from app.workflows.digest.common.models import DigestMaterialContext, SectionPacket, SourcePacket
 from app.workflows.digest.docgen.lib.models import ChapterGenerationTask
+from app.workflows.digest.docgen.lib.unit_tests import ChapterUnitTestGenerationError, ChapterUnitTestItem, ChapterUnitTestSet
+from app.workflows.digest.docgen.nodes import generate_chapters as text_generate_chapters
 from app.workflows.digest.docgen_multimodal.lib import writer, writer_images
 from app.workflows.digest.docgen_multimodal.lib.chapter_visual_context import visual_source_url
 from app.workflows.digest.docgen_multimodal.lib.models import RereadAssessment, VisualEvidence
@@ -201,7 +204,7 @@ def test_failed_image_call_retries_text_without_changing_context(monkeypatch, fa
 
 
 @pytest.mark.parametrize("image_failure", [None, "error", "unclosed_fence"])
-def test_writer_contract_repair_keeps_messages_and_api_mode_consistent(monkeypatch, image_failure) -> None:
+def test_writer_keeps_count_mismatch_and_preserves_image_fallback(monkeypatch, image_failure) -> None:
     material, evidence, plan, _store = _case(monkeypatch)
     plan["execution_contract"]["quantity_constraints"] = {"body_section_count": 1}
     calls = []
@@ -213,9 +216,7 @@ def test_writer_contract_repair_keeps_messages_and_api_mode_consistent(monkeypat
             if image_failure == "error":
                 raise RuntimeError("gateway rejected images")
             return _MARKDOWN + "\n```python\nprint(1)\n"
-        if len(calls) == 1 + int(image_fails):
-            return _MARKDOWN + "\n## Extra summary\n\nRepeated explanation.\n"
-        return _MARKDOWN
+        return _MARKDOWN + "\n## Extra summary\n\nAdditional explanation.\n"
 
     result = asyncio.run(writer.DocGenWriterRuntime(TracedExecutionContext(
         course_id="course_multimodal", llm_caller=complete,
@@ -224,14 +225,12 @@ def test_writer_contract_repair_keeps_messages_and_api_mode_consistent(monkeypat
         material_context=material, visual_evidence=evidence,
     ))
 
-    assert len(calls) == 2 + int(image_fails)
+    assert len(calls) == 1 + int(image_fails)
     messages, kwargs = calls[-1]
     assert isinstance(messages[1]["content"], str if image_fails else list)
     assert kwargs.get("api_mode") == (None if image_fails else "chat_completions")
-    assert kwargs["extra_metadata"]["docgen_stage"] == "writer_contract_repair"
-    assert result.metadata["writer_contract_repair_attempted"] is True
     assert result.metadata["writer_reread_fallback_text_only"] is image_fails
-    assert "Extra summary" not in result.content
+    assert "Extra summary" in result.content
 
 
 def test_writer_without_recommended_images_preserves_text_only_path(monkeypatch) -> None:
@@ -400,3 +399,119 @@ def test_chapter_node_passes_routed_original_to_writer_and_records_reread(monkey
     assert quiz_calls[0]["writing_contract"]["user_prompt"] == state["user_prompt"]
     assert quiz_calls[0]["writing_contract"]["writing_instructions"] == "\n".join(task.writing_rules)
     assert quiz_calls[0]["writing_contract"]["quantity_constraints"] == {"chapter_end_question_count": 2}
+
+
+@pytest.mark.parametrize("node_module", [text_generate_chapters, generate_chapters], ids=["text", "multimodal"])
+@pytest.mark.parametrize("failure_mode", ["review_warning", "unit_test", "writer"])
+def test_chapter_node_retains_body_and_review_warning(monkeypatch, node_module, failure_mode: str) -> None:
+    material, evidence, plan, _store = _case(monkeypatch)
+    previews = []
+    events = []
+    warning = "本章部分练习未完成独立复核，答案与解析仅供参考，请结合正文核对。"
+
+    async def research(_self, **kwargs):
+        return TracedExecutionResult()
+
+    async def run_writer(_self, **kwargs):
+        if failure_mode == "writer":
+            await kwargs["on_stream_update"](_MARKDOWN)
+            raise node_module.DocGenWriterNoContentError("writer failed after streaming")
+        return TracedExecutionResult(content=_MARKDOWN)
+
+    async def unit_test(**kwargs):
+        if failure_mode == "unit_test":
+            raise ChapterUnitTestGenerationError("invalid test")
+        kwargs["review_warnings"].append(warning)
+        return kwargs["body_markdown"] + "\n\n## 单元测试\n\n> [!WARNING]\n> " + warning
+
+    async def progress(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(node_module.DocGenChapterContextRuntime, "run", research)
+    monkeypatch.setattr(node_module.DocGenWriterRuntime, "run", run_writer)
+    monkeypatch.setattr(node_module, "generate_chapter_unit_test_markdown", unit_test)
+    monkeypatch.setattr(node_module, "publish_docgen_progress", progress)
+    monkeypatch.setattr(node_module, "publish_workflow_stream_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(node_module, "upsert_knowledge_build_chapter_progress", lambda *args, **kwargs: None)
+    monkeypatch.setattr(node_module, "upsert_knowledge_build_chapter_preview", lambda *args, **kwargs: previews.append(kwargs["chapter_preview"]))
+    monkeypatch.setattr(node_module, "append_knowledge_build_recent_event", lambda *args, **kwargs: events.append(kwargs["event"]))
+    task = ChapterGenerationTask(
+        chapter_index=1, confirmed_title="Custom architecture", concept_targets=["beta"],
+        source_slices=plan["source_slices"], min_word_count=1, target_word_count=1200,
+    )
+    context = WorkflowContext(
+        workflow_name="digest.docgen", course_id="course_resilience", event_bus=InProcessEventBus(),
+    )
+    state = {
+        "course_id": "course_resilience", "requested_at": utcnow(), "total_chapters": 1,
+        "shared_inputs": material, "chapter_task": task.model_dump(mode="json"),
+        "digest_mode": "systematic", "visual_evidence_items": [evidence[1].model_dump(mode="json")],
+    }
+    node = node_module.build_generate_chapters_node(context=context)
+
+    if failure_mode == "writer":
+        with pytest.raises(node_module.DocGenWriterNoContentError):
+            asyncio.run(node(state))
+        failed = [item for item in previews if item.get("status") == "failed"][-1]
+        assert "custom beta link joins" in failed["excerpt"]
+        assert "章节写作没有生成" in failed["excerpt"]
+        assert failed["word_count"] > 0
+    else:
+        result = asyncio.run(node(state))
+        draft = result["chapter_drafts"][0]
+        expected_warning = node_module.MISSING_UNIT_TEST_WARNING if failure_mode == "unit_test" else warning
+        assert expected_warning in draft["quality_signals"]["warnings"]
+        assert "custom beta link joins" in draft["markdown"]
+        assert draft["fallback_used"] is True
+        expected_stage = "chapter_unit_test_deferred" if failure_mode == "unit_test" else "chapter_unit_test_review_deferred"
+        assert any(item["stage"] == expected_stage for item in events)
+
+
+@pytest.mark.parametrize("node_module", [text_generate_chapters, generate_chapters], ids=["text", "multimodal"])
+def test_chapter_node_keeps_valid_questions_when_real_review_times_out(monkeypatch, node_module) -> None:
+    material, evidence, plan, _store = _case(monkeypatch)
+    stages = []
+
+    async def research(_self, **kwargs):
+        return TracedExecutionResult()
+
+    async def run_writer(_self, **kwargs):
+        return TracedExecutionResult(content=_MARKDOWN)
+
+    async def fake_llm(_messages, **kwargs):
+        stage = kwargs["extra_metadata"]["docgen_stage"]
+        stages.append(stage)
+        if stage == "review_chapter_unit_test":
+            raise LLMTimeoutError(timeout_s=1)
+        return ChapterUnitTestSet(items=[ChapterUnitTestItem(
+            type="短答题", target=f"连接{i}", stem=f"解释第{i}条连接。",
+            answer=f"连接{i}用于传递信息。", basis="结合正文说明。",
+        ) for i in (1, 2)])
+
+    async def progress(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(node_module.DocGenChapterContextRuntime, "run", research)
+    monkeypatch.setattr(node_module.DocGenWriterRuntime, "run", run_writer)
+    monkeypatch.setattr(TracedExecutionContext, "resolve_llm_caller", lambda _self: fake_llm)
+    monkeypatch.setattr(node_module, "publish_docgen_progress", progress)
+    for name in ("publish_workflow_stream_event", "upsert_knowledge_build_chapter_progress",
+                 "upsert_knowledge_build_chapter_preview", "append_knowledge_build_recent_event"):
+        monkeypatch.setattr(node_module, name, lambda *args, **kwargs: None)
+    task = ChapterGenerationTask(
+        chapter_index=1, confirmed_title="Custom architecture", source_slices=plan["source_slices"],
+        min_word_count=1, target_word_count=1200, quantity_constraints={"chapter_end_question_count": 2},
+    )
+    context = WorkflowContext(workflow_name="digest.docgen", course_id="course_resilience", event_bus=InProcessEventBus())
+    result = asyncio.run(node_module.build_generate_chapters_node(context=context)({
+        "course_id": "course_resilience", "requested_at": utcnow(), "total_chapters": 1,
+        "shared_inputs": material, "chapter_task": task.model_dump(mode="json"), "digest_mode": "systematic",
+        "visual_evidence_items": [evidence[1].model_dump(mode="json")],
+    }))
+
+    draft = result["chapter_drafts"][0]
+    assert stages == ["generate_chapter_unit_test", "review_chapter_unit_test", "review_chapter_unit_test"]
+    assert draft["markdown"].count("> [!QUESTION]") == 2
+    assert "未完成独立复核" in draft["markdown"]
+    assert any("未完成独立复核" in item for item in draft["quality_signals"]["warnings"])
+    assert result["llm_calls_total"] >= 3

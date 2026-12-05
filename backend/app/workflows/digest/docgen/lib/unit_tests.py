@@ -17,6 +17,8 @@ from app.workflows.digest.docgen.lib.models import (
 )
 
 UNIT_TEST_BATCH_SIZE = 12
+DEFERRED_UNIT_TEST_REVIEW_WARNING = "本章部分练习未完成独立复核，答案与解析仅供参考，请结合正文核对。"
+MISSING_UNIT_TEST_WARNING = "本章章末测试未能生成，请补充练习或稍后重新生成。"
 
 
 _BODY_TEST_OR_RECAP_HEADING_RE = re.compile(r"(?ms)^##\s+(?P<title>[^\n]+?)\s*\n.*?(?=^##\s+|\Z)")
@@ -416,6 +418,18 @@ def split_final_unit_test_section(markdown: str) -> tuple[str, str]:
     )
 
 
+def ensure_deferred_unit_test_review_warning(markdown: str) -> str:
+    """Keep the visible warning if a later repair replaced the test section."""
+
+    body, section = split_final_unit_test_section(markdown)
+    preamble = section.split("> [!QUESTION]", 1)[0]
+    if not section or DEFERRED_UNIT_TEST_REVIEW_WARNING in preamble:
+        return markdown
+    heading, _, content = section.partition("\n")
+    section = f"{heading}\n\n> [!WARNING]\n> {DEFERRED_UNIT_TEST_REVIEW_WARNING}\n\n{content.lstrip()}"
+    return ((body + "\n\n") if body else "") + section.rstrip() + "\n"
+
+
 def _markdown_explanation_lines(value: str, *, limit: int = 520) -> list[str]:
     text, fenced_blocks = _protect_fenced_code_blocks(_markdown_text(value, limit=limit))
     if not text:
@@ -594,7 +608,65 @@ def markdown_unit_test_type_quota_issues(
     return issues
 
 
-def _callout_visible_lines(lines: list[str], *, marker_rest: str) -> tuple[list[str], bool]:
+def normalize_unit_test_callouts(markdown: str) -> str:
+    """Keep a closed, loosely quoted display formula in its existing callout."""
+
+    text = str(markdown or "").replace("\r\n", "\n").replace("\r", "\n")
+    visible, fenced_blocks = _protect_fenced_code_blocks(text)
+    headings = list(_STANDARD_UNIT_TEST_HEADING_RE.finditer(visible))
+    if len(headings) != 1:
+        return markdown
+
+    lines = visible.split("\n")
+    start = visible[:headings[0].end()].count("\n") + 1
+    active_callout = False
+    index = start
+    delimiter = re.compile(r"^\s*(?:>\s*)?\$\$\s*$")
+    while index < len(lines):
+        line = lines[index]
+        if re.match(r"^\s*##\s+", line):
+            break
+        if _UNIT_TEST_CALLOUT_START_RE.match(line):
+            active_callout = True
+            index += 1
+            continue
+        previous = index - 1
+        if previous >= start and not lines[previous].strip():
+            previous -= 1
+        attached = previous >= start and _BLOCKQUOTE_BODY_RE.match(lines[previous]) is not None
+        if active_callout and attached and delimiter.match(line):
+            end = index + 1
+            while end < len(lines):
+                if _UNIT_TEST_CALLOUT_START_RE.match(lines[end]) or re.match(r"^\s*#{1,6}\s+", lines[end]):
+                    break
+                if delimiter.match(lines[end]):
+                    break
+                end += 1
+            if end < len(lines) and delimiter.match(lines[end]):
+                for pos in range(index, end + 1):
+                    if _BLOCKQUOTE_BODY_RE.match(lines[pos]) is None:
+                        lines[pos] = "> " + lines[pos] if lines[pos].strip() else ">"
+                index = end + 1
+                continue
+        index += 1
+    return _restore_fenced_code_blocks("\n".join(lines), fenced_blocks)
+
+
+def _callout_visible_lines(
+    lines: list[str], *, marker_rest: str, allow_trailing_artifacts: bool = False,
+) -> tuple[list[str], bool]:
+    if allow_trailing_artifacts:
+        end = len(lines)
+        while end:
+            value = lines[end - 1].strip()
+            is_comment = (
+                re.fullmatch(r"<!--.*-->", value) is not None
+                and not value.startswith("<!--ATM_FENCED_CODE_BLOCK_")
+            )
+            if value and not is_comment and re.fullmatch(r"(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,}", value) is None:
+                break
+            end -= 1
+        lines = lines[:end]
     visible: list[str] = []
     has_floating_line = False
     if marker_rest.strip():
@@ -771,6 +843,7 @@ def unit_test_structure_issues(markdown: str, *, expected_question_count: int | 
             answer_lines, answer_has_floating = _callout_visible_lines(
                 answer[2],
                 marker_rest=answer[1],
+                allow_trailing_artifacts=block_index + 1 == len(blocks) - 1,
             )
         if question_has_floating or answer_has_floating:
             issues.append(f"第 {question_ordinal} 题有内容跑出 QUESTION/ANSWER 引用块。")
@@ -1048,7 +1121,10 @@ def _normalize_published_explanation_steps(markdown: str) -> str:
             index += 1
             continue
 
-        if any("<!--ATM_FENCED_CODE_BLOCK_" in part for part in explanation_parts):
+        if any(
+            "<!--ATM_FENCED_CODE_BLOCK_" in part or "$$" in part or r"\[" in part or r"\]" in part
+            for part in explanation_parts
+        ):
             normalized.extend(lines[index:cursor])
             index = cursor
             continue
@@ -1121,9 +1197,12 @@ __all__ = [
     "ChapterUnitTestGenerationError",
     "ChapterUnitTestItem",
     "ChapterUnitTestSet",
+    "DEFERRED_UNIT_TEST_REVIEW_WARNING",
     "append_unit_test_markdown",
+    "ensure_deferred_unit_test_review_warning",
     "has_unit_test_heading",
     "normalize_published_unit_test_sections",
+    "normalize_unit_test_callouts",
     "normalize_unit_test_choice_answers",
     "render_unit_test_markdown",
     "split_final_unit_test_section",

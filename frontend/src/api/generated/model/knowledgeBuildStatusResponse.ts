@@ -10,6 +10,8 @@
  */
 export interface KnowledgeBuildStatusResponse {
   image_understanding_enabled?: boolean;
+  /** Whether this build has a saved continuation record. */
+  resume_available?: boolean;
   /** idle / accepted / running / publishing / completed / failed / cancelled */
   status: string;
   /** Build request timestamp. */

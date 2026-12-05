@@ -10,6 +10,7 @@ from typing import Any
 import structlog
 from pydantic import Field, create_model
 
+from app.shared.infra.exceptions import LLMCallError, LLMTimeoutError, MissingLLMApiKeyError
 from app.shared.infra.llm_support import acompletion_with_fallback
 from app.workflows.digest.docgen.lib.model_policy import (
     DocGenModelStep,
@@ -21,8 +22,10 @@ from app.workflows.digest.docgen.lib.unit_tests import (
     ChapterUnitTestGenerationError,
     ChapterUnitTestItem,
     ChapterUnitTestSet,
+    DEFERRED_UNIT_TEST_REVIEW_WARNING,
     _prepare_unit_test_items,
     append_unit_test_markdown,
+    ensure_deferred_unit_test_review_warning,
     render_unit_test_markdown,
     unit_test_structure_issues,
     unit_test_type_quota_issues,
@@ -64,6 +67,7 @@ async def _generate_chapter_unit_test_items(
     llm_caller: Callable[..., Awaitable[Any]] | None = None,
     extra_metadata: Mapping[str, object] | None = None,
     previous_items: Sequence[ChapterUnitTestItem] = (),
+    review_warnings: list[str] | None = None,
 ) -> list[ChapterUnitTestItem]:
     """Generate and independently review one bounded batch of questions.
 
@@ -103,6 +107,7 @@ async def _generate_chapter_unit_test_items(
     output_budget = max(int(kwargs.get("max_tokens") or 0), 600 * safe_max + 400)
     kwargs["max_tokens"] = output_budget
     candidate: ChapterUnitTestSet | None = None
+    usable_candidate: list[ChapterUnitTestItem] | None = None
     generation_issue = ""
     try:
         response = await caller(messages, **kwargs, response_model=response_model)
@@ -116,14 +121,20 @@ async def _generate_chapter_unit_test_items(
             fallback_targets=required,
         )
         issues = unit_test_structure_issues(append_unit_test_markdown(body_markdown, candidate_markdown))
-        issues.extend(_unit_test_type_quota_issues(
-            _prepare_unit_test_items(
-                list(candidate.items), title=chapter_title, min_items=safe_min,
-                max_items=safe_max, fallback_targets=required,
-            ), practice_plan,
-        ))
+        candidate_items = _prepare_unit_test_items(
+            list(candidate.items), title=chapter_title, min_items=safe_min,
+            max_items=safe_max, fallback_targets=required,
+        )
+        issues.extend(_unit_test_type_quota_issues(candidate_items, practice_plan))
+        _prepare_unit_test_items(
+            [*previous_items, *candidate_items], title=chapter_title,
+            min_items=len(previous_items) + len(candidate_items),
+            max_items=len(previous_items) + len(candidate_items), fallback_targets=required,
+        )
         if issues:
             generation_issue = "；".join(issues)
+        else:
+            usable_candidate = candidate_items
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -138,6 +149,7 @@ async def _generate_chapter_unit_test_items(
     review_candidate = candidate
     review_issue = generation_issue
     last_error: Exception | None = None
+    review_unavailable_only = True
     for review_attempt in range(1, 3):
         review_messages = build_chapter_unit_test_review_messages(
             chapter_title=chapter_title,
@@ -163,6 +175,7 @@ async def _generate_chapter_unit_test_items(
         review_kwargs["max_tokens"] = max(int(review_kwargs.get("max_tokens") or 0), output_budget)
         try:
             response = await caller(review_messages, **review_kwargs, response_model=response_model)
+            review_unavailable_only = False
             reviewed = response if isinstance(response, ChapterUnitTestSet) else ChapterUnitTestSet.model_validate(response)
             reviewed.chapter_index = chapter_index
             review_candidate = reviewed
@@ -199,6 +212,8 @@ async def _generate_chapter_unit_test_items(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if not isinstance(exc, (LLMCallError, LLMTimeoutError, MissingLLMApiKeyError, TimeoutError, OSError)):
+                review_unavailable_only = False
             last_error = exc
             review_issue = str(exc)[:500] or type(exc).__name__
 
@@ -212,6 +227,16 @@ async def _generate_chapter_unit_test_items(
             generation_issue=generation_issue[:240],
         )
 
+    if usable_candidate is not None and review_unavailable_only:
+        if review_warnings is not None and DEFERRED_UNIT_TEST_REVIEW_WARNING not in review_warnings:
+            review_warnings.append(DEFERRED_UNIT_TEST_REVIEW_WARNING)
+        logger.warning(
+            "docgen_chapter_unit_test_review_deferred",
+            chapter_index=chapter_index,
+            title=chapter_title,
+            batch_index=(extra_metadata or {}).get("unit_test_batch_index"),
+        )
+        return usable_candidate
     if isinstance(last_error, ChapterUnitTestGenerationError):
         raise last_error
     raise ChapterUnitTestGenerationError(
@@ -256,6 +281,7 @@ async def generate_chapter_unit_test_markdown(
     writing_contract: Mapping[str, object] | None = None,
     llm_caller: Callable[..., Awaitable[Any]] | None = None,
     extra_metadata: Mapping[str, object] | None = None,
+    review_warnings: list[str] | None = None,
 ) -> str:
     """Honor the full chapter contract with bounded generation/review batches."""
     minimum = max(1, int(min_items or 1))
@@ -274,6 +300,7 @@ async def generate_chapter_unit_test_markdown(
         raise ChapterUnitTestGenerationError(f"Invalid chapter-end question plan: {exc}") from exc
     batches = _partition_practice_plan(plan, total=maximum, batch_size=UNIT_TEST_BATCH_SIZE)
     all_items: list[ChapterUnitTestItem] = []
+    deferred_warnings: list[str] = []
     for index, (count, batch_plan) in enumerate(batches, start=1):
         contract = dict(writing_contract or {})
         if len(batches) > 1:
@@ -299,6 +326,7 @@ async def generate_chapter_unit_test_markdown(
             writing_contract=contract, llm_caller=llm_caller,
             extra_metadata={**dict(extra_metadata or {}), "unit_test_batch_index": index,
                             "unit_test_batch_count": len(batches)}, previous_items=all_items,
+            review_warnings=deferred_warnings,
         )
         all_items.extend(items)
     issues = _unit_test_type_quota_issues(all_items, plan)
@@ -320,6 +348,10 @@ async def generate_chapter_unit_test_markdown(
         ChapterUnitTestSet(chapter_index=chapter_index, items=all_items), title=chapter_title,
         min_items=minimum, max_items=maximum, fallback_targets=list(required_elements),
     )
+    if deferred_warnings:
+        rendered = ensure_deferred_unit_test_review_warning(rendered)
+        if review_warnings is not None:
+            review_warnings.extend(deferred_warnings)
     published = append_unit_test_markdown(body_markdown, rendered)
     issues = unit_test_structure_issues(published, expected_question_count=explicit_total)
     if issues:

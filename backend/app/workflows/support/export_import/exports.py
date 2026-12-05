@@ -22,9 +22,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlmodel import Session, SQLModel, func, select
 
-from app.shared.infra.exceptions import InvalidImportPackageError
+from app.shared.infra.exceptions import AITeachMeError, InvalidImportPackageError
 from app.shared.infra.runtime import get_app_version, is_cloud_mode
 from app.shared.infra.storage import (
+    build_file_storage_segment,
     build_course_storage_scope,
     get_content_store,
     run_store_sync,
@@ -64,6 +65,12 @@ from app.workflows.support.courses.icons import (
     COURSE_ICON_SETTINGS_KEY,
     infer_course_icon_key,
     normalize_course_icon_key,
+)
+from app.workflows.support.export_import.limits import (
+    MAX_IMPORT_ARCHIVE_MEMBERS,
+    MAX_IMPORT_PACKAGE_BYTES,
+    MAX_IMPORT_PACKAGE_SIZE_MB,
+    MAX_IMPORTED_ASSET_BYTES,
 )
 
 logger = structlog.get_logger()
@@ -389,7 +396,18 @@ def export_course(
 
             manifest = _build_manifest(course, exported, options)
             zf.writestr("manifest.json", manifest.model_dump_json(indent=2))
+            members = zf.infolist()
+            if len(members) > MAX_IMPORT_ARCHIVE_MEMBERS or sum(item.file_size for item in members) > MAX_IMPORT_PACKAGE_BYTES:
+                raise AITeachMeError(
+                    detail=f"课程包内容超过 {MAX_IMPORT_PACKAGE_SIZE_MB} MB 或文件数量限制，暂时无法导出。",
+                    status_code=413, error_code="EXPORT_PACKAGE_TOO_LARGE",
+                )
 
+        if tmp_path.stat().st_size > MAX_IMPORT_PACKAGE_BYTES:
+            raise AITeachMeError(
+                detail=f"课程包超过 {MAX_IMPORT_PACKAGE_SIZE_MB} MB，暂时无法导出。",
+                status_code=413, error_code="EXPORT_PACKAGE_TOO_LARGE",
+            )
         logger.info("course_exported", course_id=course_id, course_name=course.name, path=str(tmp_path))
         return tmp_path
 
@@ -561,7 +579,42 @@ def _query_table(
     else:
         return []
 
-    return [_record_to_dict(row) for row in rows]
+    records = [_record_to_dict(row) for row in rows]
+    if spec.name == "course" and not options.include_profile:
+        for record in records:
+            record["profile_json"] = "{}"
+    elif spec.name == "chat_session" and not options.include_chat_history:
+        for record in records:
+            meta = _decode_settings_json(record.get("meta_json"))
+            confirmed = meta.get("confirmed_plan")
+            if not isinstance(confirmed, dict):
+                continue
+            confirmed = dict(confirmed)
+            plan = confirmed.get("plan_json")
+            plan = dict(plan) if isinstance(plan, dict) else {}
+            # The confirmed plan can embed a verbatim transcript in its context.
+            plan.pop("docgen_history_brief", None)
+            plan.pop("planner_context", None)
+            if not options.include_profile:
+                plan.pop("diagnose", None)
+                plan.pop("diagnose_status", None)
+                plan.pop("diagnose_note", None)
+            confirmed["plan_json"] = plan
+            record["title"] = "课程构建方案"
+            record["meta_json"] = {
+                "source": "build_planner",
+                "planner_session_id": record.get("id"),
+                "planner_status": "confirmed",
+                "user_prompt": confirmed.get("user_prompt") or plan.get("user_prompt") or "",
+                "digest_mode": confirmed.get("digest_mode") or plan.get("digest_mode") or "",
+                "selected_file_ids": confirmed.get("selected_file_ids") or [],
+                "model_override": plan.get("model_override"),
+                "latest_plan": plan,
+                "latest_summary": confirmed.get("plan") or "",
+                "confirmed_plan_id": confirmed.get("id"),
+                "confirmed_plan": confirmed,
+            }
+    return records
 
 
 def _record_to_dict(record: SQLModel) -> dict:
@@ -569,11 +622,40 @@ def _record_to_dict(record: SQLModel) -> dict:
     for key, value in record.model_dump().items():
         if isinstance(record, Course) and key in {"build_lock_holder", "build_lock_at"}:
             continue
-        if hasattr(value, "isoformat"):
+        if isinstance(record, RawFile) and key in {"parse_metadata_json", "parse_metadata"}:
+            data[key] = _sanitize_parse_metadata(value, fallback="{}" if key == "parse_metadata_json" else None)
+        elif hasattr(value, "isoformat"):
             data[key] = value.isoformat()
         else:
             data[key] = value
     return data
+
+
+def _sanitize_parse_metadata(value: Any, *, fallback: str | None) -> str | None:
+    """Remove parser credentials without changing the source file's database record."""
+
+    if value is None:
+        return fallback
+    try:
+        decoded = json.loads(value) if isinstance(value, str) else value
+    except (TypeError, ValueError):
+        return fallback
+    if not isinstance(decoded, (dict, list)):
+        return fallback
+
+    def sanitize(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {
+                key: sanitize(child)
+                for key, child in item.items()
+                if str(key).strip().lower() not in {"api_token", "token", "access_token", "api_key"}
+                and not str(key).strip().lower().endswith("_api_token")
+            }
+        if isinstance(item, list):
+            return [sanitize(child) for child in item]
+        return item
+
+    return json.dumps(sanitize(decoded), ensure_ascii=False)
 
 
 def _prepare_imported_course_settings(record_data: dict[str, Any], course_name: str) -> None:
@@ -753,6 +835,8 @@ def _import_table(
                 "raw_file",
                 id_map,
             )
+        elif spec.name in {"knowledge_unit", "knowledge_edge"}:
+            _remap_evidence_refs(record_data, id_map, spec.name, warnings)
         elif spec.name == "knowledge_graph_source_ref":
             _remap_graph_source_ref_entity(record_data, id_map, warnings)
             _remap_json_int_list_text_field(
@@ -768,6 +852,12 @@ def _import_table(
         if spec.name == "raw_file":
             record_data.pop("uid", None)
         if spec.name == "raw_file":
+            record_data["parse_metadata_json"] = _sanitize_parse_metadata(
+                record_data.get("parse_metadata_json"), fallback="{}",
+            )
+            record_data["parse_metadata"] = _sanitize_parse_metadata(
+                record_data.get("parse_metadata"), fallback=None,
+            )
             record_data["id"] = (
                 published_knowledge_docs_source_id(new_course_id)
                 if is_published_source else f"file_{uuid.uuid4().hex}"
@@ -880,11 +970,14 @@ def _import_table(
     if pending_self_refs:
         session.flush()
 
-    return len(table_id_map)
+    return len(set(table_id_map.values()))
 
 
 def _lookup_mapped_id(old_id: Any, ref_map: dict[Any, Any]) -> Any | None:
-    new_id = ref_map.get(old_id)
+    try:
+        new_id = ref_map.get(old_id)
+    except TypeError:
+        return None
     if new_id is None and isinstance(old_id, str) and old_id.isdigit():
         new_id = ref_map.get(int(old_id))
     if new_id is None and isinstance(old_id, int):
@@ -990,6 +1083,48 @@ def _remap_optional_json_id_list_text_field(
         if (new_id := _lookup_mapped_id(old_id, ref_map)) is not None
     ]
     record[field_name] = json.dumps(remapped, ensure_ascii=False)
+
+
+def _remap_evidence_refs(
+    record: dict[str, Any],
+    id_map: dict[str, dict[Any, Any]],
+    table_name: str,
+    warnings: list[str],
+) -> None:
+    raw_refs = record.get("evidence_refs_json") or "[]"
+    try:
+        refs = json.loads(raw_refs) if isinstance(raw_refs, str) else raw_refs
+    except (TypeError, ValueError):
+        refs = None
+    if not isinstance(refs, list):
+        record["evidence_refs_json"] = "[]"
+        warnings.append(f"{table_name}: 证据引用格式无效，已跳过。")
+        return
+
+    remapped = []
+    skipped = 0
+    for raw_ref in refs:
+        if not isinstance(raw_ref, dict):
+            skipped += 1
+            continue
+        ref = dict(raw_ref)
+        valid = True
+        for field, table in (("file_id", "raw_file"), ("document_id", "raw_file"), ("chunk_id", "retrieval_chunk")):
+            old_id = ref.get(field)
+            if old_id in (None, "", 0, "0"):
+                continue
+            new_id = _lookup_mapped_id(old_id, id_map.get(table) or {})
+            if new_id is None:
+                valid = False
+                break
+            ref[field] = new_id
+        if valid:
+            remapped.append(ref)
+        else:
+            skipped += 1
+    record["evidence_refs_json"] = json.dumps(remapped, ensure_ascii=False)
+    if skipped:
+        warnings.append(f"{table_name}: 有 {skipped} 条证据引用缺少资料或切片，已跳过。")
 
 
 def _remap_chat_message_contexts(
@@ -1267,6 +1402,42 @@ def _pack_files(
 
     # KnowledgeDocument rows already carry the published markdown content. The package only
     # needs non-DB docgen assets such as the cover image and referenced public assets.
+    if options.include_raw_markdowns:
+        for raw_file in raw_files:
+            if not raw_file.asset_dir:
+                continue
+            prefix = str(raw_file.asset_dir).replace("\\", "/").rstrip("/") + "/"
+            user_scope = cs.user_file_scope(user_id=raw_file.user_id)
+            allowed_prefixes = [f"{user_scope.namespace}/", f"{namespace}/assets/"]
+            if raw_file.origin_course_id:
+                try:
+                    origin_scope = build_course_storage_scope(
+                        user_id=raw_file.user_id, course_id=raw_file.origin_course_id,
+                    )
+                except AITeachMeError:
+                    pass
+                else:
+                    allowed_prefixes.append(f"{origin_scope.namespace}/assets/")
+            if (
+                any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
+                or not any(prefix.startswith(allowed) for allowed in allowed_prefixes)
+            ):
+                raise ValueError("资料图片的存储路径不属于当前用户或课程。")
+            segment = build_file_storage_segment(file_id=raw_file.id, filename=raw_file.filename)
+            for key in sorted(run_store_sync(cs.list_prefix, prefix)):
+                if not key.startswith(prefix):
+                    raise ValueError("资料图片的存储路径不属于指定目录。")
+                relative = key[len(prefix):]
+                if not relative or "\\" in relative or any(part in {"", ".", ".."} for part in relative.split("/")):
+                    raise ValueError("资料图片包含不安全的存储路径。")
+                data = run_store_sync(cs.read_bytes, key)
+                if Path(relative).suffix.lower() in _DOCGEN_COVER_IMAGE_EXTENSIONS and len(data) > MAX_IMPORTED_ASSET_BYTES:
+                    raise AITeachMeError(
+                        detail="单个资料图片超过 16 MiB，暂时无法导出。",
+                        status_code=413, error_code="EXPORT_PACKAGE_TOO_LARGE",
+                    )
+                zf.writestr(f"files/assets/{segment}/{relative}", data)
+
     if options.include_knowledge_docs:
         _pack_latest_docgen_cover()
         _pack_referenced_share_assets(zf, cs, namespace, knowledge_documents)
@@ -1286,6 +1457,11 @@ def _pack_referenced_share_assets(
         if data is None:
             logger.warning("course_export_share_asset_missing", namespace=namespace, asset_path=asset_path)
             continue
+        if Path(asset_path).suffix.lower() in _DOCGEN_COVER_IMAGE_EXTENSIONS and len(data) > MAX_IMPORTED_ASSET_BYTES:
+            raise AITeachMeError(
+                detail="单个课程图片超过 16 MiB，暂时无法导出。",
+                status_code=413, error_code="EXPORT_PACKAGE_TOO_LARGE",
+            )
         zf.writestr(f"{SHARE_ASSET_ROOT}/{asset_path}", data)
         packed.add(asset_path)
 
@@ -1505,7 +1681,14 @@ def _read_manifest(extract_dir: Path) -> _ExportManifest:
     manifest_path = extract_dir / "manifest.json"
     if not manifest_path.exists():
         raise ValueError("Invalid .atmx file: missing manifest.json")
-    manifest = _ExportManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and "course" not in data and isinstance(data.get("subject"), dict):
+        legacy_subject = data["subject"]
+        slug = str(legacy_subject.get("slug") or "").strip()
+        if not slug:
+            raise ValueError("旧版课程包缺少有效的课程标识。")
+        data["course"] = {"course_id": slug, "name": str(legacy_subject.get("name") or "导入课程")}
+    manifest = _ExportManifest.model_validate(data)
     if manifest.format_version not in SUPPORTED_FORMAT_VERSIONS:
         raise ValueError(
             f"Unsupported format version: {manifest.format_version}. "

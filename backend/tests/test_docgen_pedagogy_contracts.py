@@ -373,7 +373,8 @@ def test_sprint_rule_review_does_not_infer_problem_organization_from_title_keywo
         action for action in actions if action.action_id.endswith("_sprint_problem_organization")
     ]
     assert organization_actions == []
-    assert report.passed is False
+    assert report.passed is True
+    assert any("缺少固定的章末" in warning for warning in report.warnings)
 
 
 def test_rule_review_does_not_use_keyword_matching_to_patch_teaching_semantics() -> None:
@@ -540,10 +541,10 @@ def test_sprint_rule_review_does_not_keyword_reject_unanswered_practice() -> Non
         action for action in actions if action.action_id.endswith("_sprint_unanswered_self_check")
     ]
     assert unanswered_actions == []
-    assert report.passed is False
+    assert report.passed is True
 
 
-def test_rule_review_requires_fixed_unit_test_as_final_h2() -> None:
+def test_rule_review_reports_unit_test_structure_without_requesting_a_rewrite() -> None:
     task = ChapterGenerationTask(
         chapter_index=1,
         confirmed_title="函数图像",
@@ -565,7 +566,7 @@ def test_rule_review_requires_fixed_unit_test_as_final_h2() -> None:
         ),
     )
 
-    _reviewed, _report, missing_actions = _rule_review_chapter(
+    _reviewed, missing_report, missing_actions = _rule_review_chapter(
         draft=missing_draft,
         task=task,
         claim_ledger=None,
@@ -573,7 +574,7 @@ def test_rule_review_requires_fixed_unit_test_as_final_h2() -> None:
         conflict_report=None,
         digest_mode="systematic",
     )
-    _reviewed, _report, misplaced_actions = _rule_review_chapter(
+    _reviewed, misplaced_report, misplaced_actions = _rule_review_chapter(
         draft=misplaced_draft,
         task=task,
         claim_ledger=None,
@@ -582,17 +583,13 @@ def test_rule_review_requires_fixed_unit_test_as_final_h2() -> None:
         digest_mode="systematic",
     )
 
-    missing_unit_actions = [action for action in missing_actions if action.action_id.endswith("_unit_test")]
-    misplaced_unit_actions = [action for action in misplaced_actions if action.action_id.endswith("_unit_test")]
-    assert len(missing_unit_actions) == 1
-    assert len(misplaced_unit_actions) == 1
-    assert "缺少固定的章末 `## 单元测试` 模块" in missing_unit_actions[0].reason
-    assert "`## 单元测试` 必须是本章最后一个二级标题" in misplaced_unit_actions[0].reason
-    assert "缺失时在章末补齐" in missing_unit_actions[0].instruction
-    assert "已存在但格式错误时完整替换" in missing_unit_actions[0].instruction
+    assert missing_report.passed and misplaced_report.passed
+    assert not any(action.action_type == "section_patch" for action in [*missing_actions, *misplaced_actions])
+    assert "缺少固定的章末 `## 单元测试` 模块。" in missing_report.warnings
+    assert "`## 单元测试` 必须是本章最后一个二级标题。" in misplaced_report.warnings
 
 
-def test_rule_review_short_chapter_requests_section_expansion() -> None:
+def test_rule_review_short_chapter_reports_a_warning() -> None:
     draft = EnhancedChapterDraft(
         chapter_index=1,
         title="系统学习章节",
@@ -614,9 +611,6 @@ def test_rule_review_short_chapter_requests_section_expansion() -> None:
         digest_mode="systematic",
     )
 
-    length_actions = [action for action in actions if action.action_id.endswith("_section_length")]
-    assert len(length_actions) == 1
-    assert length_actions[0].action_type == "section_patch"
-    assert length_actions[0].severity == "warning"
-    assert "扩写本章核心小节" in length_actions[0].instruction
-    assert report.passed is False
+    assert not any(action.action_type == "section_patch" for action in actions)
+    assert any("低于计划的 200 字" in warning for warning in report.warnings)
+    assert report.passed

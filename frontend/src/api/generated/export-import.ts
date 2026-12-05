@@ -167,6 +167,11 @@ export type exportCourseApiApiV1CoursesCourseIdExportPostResponse404 = {
   status: 404
 }
 
+export type exportCourseApiApiV1CoursesCourseIdExportPostResponse413 = {
+  data: ErrorResponse
+  status: 413
+}
+
 export type exportCourseApiApiV1CoursesCourseIdExportPostResponse422 = {
   data: HTTPValidationError
   status: 422
@@ -180,7 +185,7 @@ export type exportCourseApiApiV1CoursesCourseIdExportPostResponse500 = {
 export type exportCourseApiApiV1CoursesCourseIdExportPostResponseSuccess = (exportCourseApiApiV1CoursesCourseIdExportPostResponse200) & {
   headers: Headers;
 };
-export type exportCourseApiApiV1CoursesCourseIdExportPostResponseError = (exportCourseApiApiV1CoursesCourseIdExportPostResponse404 | exportCourseApiApiV1CoursesCourseIdExportPostResponse422 | exportCourseApiApiV1CoursesCourseIdExportPostResponse500) & {
+export type exportCourseApiApiV1CoursesCourseIdExportPostResponseError = (exportCourseApiApiV1CoursesCourseIdExportPostResponse404 | exportCourseApiApiV1CoursesCourseIdExportPostResponse413 | exportCourseApiApiV1CoursesCourseIdExportPostResponse422 | exportCourseApiApiV1CoursesCourseIdExportPostResponse500) & {
   headers: Headers;
 };
 

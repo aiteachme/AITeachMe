@@ -53,10 +53,7 @@ def build_repair_or_route_node(*, context: WorkflowContext):
             current_stage_description="正在修正正文、例题与答案，并整理文档格式。",
         )
         allow_llm_patches = str(state.get("digest_mode") or "").strip().lower() != "sprint"
-        # Sprint normally keeps one semantic writing pass. Deterministic
-        # presentation repairs, malformed unit tests and objectively short
-        # chapters and structured review errors are bounded exceptions.
-        # Optional semantic refinements remain visible as warnings.
+        # Sprint keeps optional refinements as warnings and still repairs content errors.
         repaired, updated_actions, unresolved, repair_trace = await repair_or_route_review_actions(
             reviewed_chapters=reviewed,
             review_actions=actions,
@@ -76,9 +73,7 @@ def build_repair_or_route_node(*, context: WorkflowContext):
         }
         llm_attempt_count = len(llm_call_groups)
         next_review_decision = str(state.get("review_decision") or "")
-        if any(action.severity == "error" and action.status != "applied" for action in updated_actions):
-            next_review_decision = "fail"
-        elif unresolved:
+        if unresolved:
             next_review_decision = "publish_with_warnings"
         elif changed_count:
             next_review_decision = "repaired"

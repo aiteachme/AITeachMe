@@ -3,6 +3,7 @@ import re
 
 import pytest
 
+from app.shared.infra.exceptions import LLMTimeoutError
 from app.workflows.digest.docgen.lib import unit_tests
 from app.workflows.digest.docgen.lib.unit_test_generation import generate_chapter_unit_test_markdown
 from app.workflows.digest.docgen.lib.presentation_policy import normalize_docgen_presentation
@@ -290,6 +291,134 @@ async def test_unit_test_review_retries_once_after_invalid_review_contract() -> 
 
 
 @pytest.mark.anyio
+async def test_valid_unit_test_survives_unavailable_review_with_visible_warning() -> None:
+    calls = 0
+    warnings: list[str] = []
+
+    async def fake_llm(_messages, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise LLMTimeoutError(timeout_s=1)
+        return ChapterUnitTestSet(items=[ChapterUnitTestItem(
+            type="短答题", target="函数定义域", stem="什么是函数定义域？",
+            answer="函数允许输入的自变量集合。", basis="依据函数的定义。",
+        )])
+
+    markdown = await generate_chapter_unit_test_markdown(
+        chapter_index=1, chapter_title="函数", digest_mode="sprint",
+        required_elements=["定义域"], chapter_end_practice_plan=[],
+        body_markdown="# 函数\n\n## 定义域\n\n函数允许输入的自变量集合。",
+        min_items=1, max_items=1, llm_caller=fake_llm, review_warnings=warnings,
+    )
+
+    assert calls == 3
+    assert warnings and "未完成独立复核" in warnings[0]
+    assert "未完成独立复核" in _prepare_chapter_markdown(markdown, title="函数")
+    assert unit_test_structure_issues(markdown, expected_question_count=1) == []
+
+
+def test_unreviewed_warning_is_restored_if_repair_replaced_the_test_section() -> None:
+    unit_test = render_unit_test_markdown(
+        ChapterUnitTestSet(items=[ChapterUnitTestItem(
+            type="短答题", target="定义域", stem="什么是函数定义域？",
+            answer="函数允许输入的自变量集合。", basis="依据函数的定义。",
+        )]), title="函数", min_items=1, max_items=1, fallback_targets=[],
+    )
+    warning = unit_tests.DEFERRED_UNIT_TEST_REVIEW_WARNING
+    published = build_merged_markdown([{
+        "chapter_index": 1, "title": "函数", "markdown": "# 函数\n\n## 定义域\n\n正文。\n\n" + unit_test,
+        "quality_signals": {"warnings": [warning]},
+    }])
+
+    assert published.count(warning) == 1
+    assert published.index(warning) < published.index("> [!QUESTION]")
+    assert unit_test_structure_issues(published) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_initial", [True, False])
+async def test_review_outage_does_not_publish_invalid_or_rejected_initial_questions(bad_initial: bool) -> None:
+    calls = 0
+
+    async def fake_llm(_messages, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ChapterUnitTestSet(items=[] if bad_initial else [ChapterUnitTestItem(
+                type="选择题", target="加法", stem="1+1是多少？",
+                options=["1", "2", "3", "4"], answer="2", basis="1加1等于2。",
+            )])
+        if calls == 2 and not bad_initial:
+            return ChapterUnitTestSet(items=[ChapterUnitTestItem(
+                type="选择题", target="加法", stem="1+1是多少？",
+                options=["1", "2", "3", "4"], answer="不在选项中", basis="重新检查。",
+            )])
+        raise LLMTimeoutError(timeout_s=1)
+
+    with pytest.raises(unit_tests.ChapterUnitTestGenerationError):
+        await generate_chapter_unit_test_markdown(
+            chapter_index=1, chapter_title="加法", digest_mode="sprint",
+            required_elements=["加法"], chapter_end_practice_plan=[],
+            body_markdown="# 加法\n\n## 加一\n\n1加1等于2。",
+            min_items=1, max_items=1, llm_caller=fake_llm,
+        )
+
+
+@pytest.mark.anyio
+async def test_review_outage_does_not_reuse_duplicate_questions_across_batches() -> None:
+    items = [ChapterUnitTestItem(
+        type="短答题", target=f"知识点{i}", stem=f"解释知识点{i}。",
+        answer=f"答案{i}。", basis=f"根据正文解释知识点{i}。",
+    ) for i in range(12)]
+
+    async def fake_llm(_messages, **kwargs):
+        metadata = kwargs["extra_metadata"]
+        if metadata["unit_test_batch_index"] == 1:
+            return ChapterUnitTestSet(items=items)
+        if metadata["docgen_stage"] == "generate_chapter_unit_test":
+            return ChapterUnitTestSet(items=[items[0]])
+        raise LLMTimeoutError(timeout_s=1)
+
+    with pytest.raises(unit_tests.ChapterUnitTestGenerationError):
+        await generate_chapter_unit_test_markdown(
+            chapter_index=1, chapter_title="函数", digest_mode="sprint",
+            required_elements=["函数"], chapter_end_practice_plan=[],
+            body_markdown="# 函数\n\n## 基础\n\n正文。", min_items=13, max_items=13,
+            writing_contract={"quantity_constraints": {"chapter_end_question_count": 13}},
+            llm_caller=fake_llm,
+        )
+
+
+@pytest.mark.anyio
+async def test_review_outage_keeps_complete_question_count_across_batches() -> None:
+    items = [ChapterUnitTestItem(
+        type="短答题", target=f"知识点{i}", stem=f"解释知识点{i}。",
+        answer=f"答案{i}。", basis=f"根据正文解释知识点{i}。",
+    ) for i in range(13)]
+
+    async def fake_llm(_messages, **kwargs):
+        metadata = kwargs["extra_metadata"]
+        if metadata["unit_test_batch_index"] == 1:
+            return ChapterUnitTestSet(items=items[:12])
+        if metadata["docgen_stage"] == "generate_chapter_unit_test":
+            return ChapterUnitTestSet(items=items[12:])
+        raise LLMTimeoutError(timeout_s=1)
+
+    markdown = await generate_chapter_unit_test_markdown(
+        chapter_index=1, chapter_title="函数", digest_mode="sprint",
+        required_elements=["函数"], chapter_end_practice_plan=[],
+        body_markdown="# 函数\n\n## 基础\n\n正文。", min_items=13, max_items=13,
+        writing_contract={"quantity_constraints": {"chapter_end_question_count": 13}},
+        llm_caller=fake_llm,
+    )
+
+    assert markdown.count("> [!QUESTION]") == 13
+    assert markdown.count("未完成独立复核") == 1
+    assert unit_test_structure_issues(markdown, expected_question_count=13) == []
+
+
+@pytest.mark.anyio
 async def test_unit_test_review_repairs_nested_presentation_markers_in_json_fields() -> None:
     calls = 0
 
@@ -331,6 +460,23 @@ def test_unit_test_contract_rejects_reversed_empty_and_floating_answers() -> Non
     assert any("游离 ANSWER" in issue or "未配对" in issue for issue in issues)
     assert any("题干为空" in issue for issue in issues)
     assert any("跑出" in issue for issue in issues)
+
+
+def test_publish_keeps_chapter_when_unit_test_quote_block_is_malformed() -> None:
+    markdown = (
+        "# 三角形与多边形\n\n## 单元测试\n\n"
+        "> [!QUESTION] **Q08｜短答题｜基础｜考点：多边形**\n>\n"
+        "> **题目**\n>\n> 说明多边形内角和。\n\n"
+        "> [!ANSWER]\n>\n> **答案**\n>\n> 见公式。\n>\n"
+        "> **解析步骤**\n>\n> 依据定义。\n\n"
+        "题答块外的模型残留文本。\n"
+    )
+
+    published = _prepare_chapter_markdown(markdown, title="三角形与多边形")
+
+    assert "题答块外的模型残留文本" in published
+    assert "章末测试格式需要核对" in published
+    assert "docgen_unit_test_contract_failed" not in published
 
 
 def test_unit_test_contract_accepts_canonical_non_choice_pair() -> None:
@@ -666,8 +812,80 @@ def test_final_chapter_normalization_rejects_question_content_outside_callout() 
         "> [!ANSWER]\n>\n> **答案**\n>\n> $1$。\n"
     )
 
-    with pytest.raises(RuntimeError, match="docgen_unit_test_contract_failed"):
-        _prepare_chapter_markdown(malformed, title="定积分")
+    prepared = _prepare_chapter_markdown(malformed, title="定积分")
+    assert "章末测试格式需要核对" in prepared and "，并说明理由。" in prepared
+
+
+@pytest.mark.parametrize("block", ["QUESTION", "ANSWER"])
+def test_final_chapter_normalization_quotes_loose_display_math(block: str) -> None:
+    question = (
+        "> [!QUESTION] **Q01｜短答题｜基础｜考点：方程**\n>\n"
+        "> **题目**\n>\n> 求解方程。\n"
+    )
+    answer = "> [!ANSWER]\n>\n> **答案**\n>\n> $x=1$。\n>\n> **解析步骤**\n>\n> 两边同时减一。\n"
+    math = "$$\nx+1=2\n$$\n"
+    if block == "QUESTION":
+        question += math + "> 写出结果。\n"
+    else:
+        answer += math
+
+    published = _prepare_chapter_markdown(
+        "# 方程\n\n## 单元测试\n\n" + question + "\n" + answer,
+        title="方程",
+    )
+
+    assert "> $$\n> x+1=2\n> $$" in published
+    assert unit_test_structure_issues(published) == []
+
+
+@pytest.mark.parametrize("trailer", ["---", "<!-- end of chapter -->", "---\n\n<!-- end of chapter -->"])
+def test_final_chapter_allows_harmless_trailing_markdown(trailer: str) -> None:
+    markdown = (
+        "# 方程\n\n## 单元测试\n\n"
+        "> [!QUESTION] **Q01｜短答题｜基础｜考点：方程**\n>\n> **题目**\n>\n> 求解 $x+1=2$。\n\n"
+        "> [!ANSWER]\n>\n> **答案**\n>\n> $x=1$。\n>\n> **解析步骤**\n>\n> 两边减一。\n\n"
+        + trailer + "\n"
+    )
+
+    assert unit_test_structure_issues(markdown) == []
+    assert _prepare_chapter_markdown(markdown, title="方程")
+
+
+def test_final_chapter_still_rejects_floating_answer_before_a_separator() -> None:
+    markdown = (
+        "# 方程\n\n## 单元测试\n\n"
+        "> [!QUESTION] **Q01｜短答题｜基础｜考点：方程**\n>\n> **题目**\n>\n> 求解 $x+1=2$。\n\n"
+        "> [!ANSWER]\n>\n> **答案**\n>\n> $x=1$。\n>\n> **解析步骤**\n>\n> 两边减一。\n\n"
+        "所以答案是 $x=1$。\n\n---\n"
+    )
+
+    prepared = _prepare_chapter_markdown(markdown, title="方程")
+    assert "章末测试格式需要核对" in prepared and "所以答案是" in prepared
+
+
+def test_final_chapter_still_rejects_floating_fenced_code_after_answer() -> None:
+    markdown = (
+        "# 方程\n\n## 单元测试\n\n"
+        "> [!QUESTION] **Q01｜短答题｜基础｜考点：方程**\n>\n> **题目**\n>\n> 求解 $x+1=2$。\n\n"
+        "> [!ANSWER]\n>\n> **答案**\n>\n> $x=1$。\n>\n> **解析步骤**\n>\n> 两边减一。\n\n"
+        "```text\n答案是 1\n```\n"
+    )
+
+    prepared = _prepare_chapter_markdown(markdown, title="方程")
+    assert "章末测试格式需要核对" in prepared and "答案是 1" in prepared
+
+
+def test_unclosed_display_math_cannot_consume_the_next_answer_block() -> None:
+    markdown = (
+        "# 方程\n\n## 单元测试\n\n"
+        "> [!QUESTION] **Q01｜短答题｜基础｜考点：方程**\n>\n> **题目**\n>\n> 求解：\n"
+        "$$\nx+1=2\n\n"
+        "> [!ANSWER]\n>\n> **答案**\n>\n> $x=1$。\n>\n> **解析步骤**\n>\n> 两边减一。\n"
+    )
+
+    normalized = unit_tests.normalize_unit_test_callouts(markdown)
+    assert "\n$$\nx+1=2\n" in normalized
+    assert any("跑出" in issue for issue in unit_test_structure_issues(normalized))
 
 
 def test_final_chapter_normalization_removes_duplicate_step_numbers() -> None:

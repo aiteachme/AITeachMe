@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import re
-
 from app.shared.infra.tools.builtin.markdown_processing import count_words
 from app.workflows.digest.docgen.lib.presentation_policy import find_docgen_presentation_issues
 from app.workflows.digest.docgen.lib.models import (
@@ -22,23 +20,6 @@ from app.workflows.digest.docgen.lib.unit_tests import unit_test_structure_issue
 
 def _chapter_anchor(draft: EnhancedChapterDraft) -> str:
     return draft.title or f"chapter:{draft.chapter_index}"
-
-
-def _chapter_unit_test_issue(markdown: str) -> str:
-    h2_titles = [
-        match.group("title").strip()
-        for match in re.finditer(r"(?m)^##\s+(?P<title>.+?)\s*$", str(markdown or ""))
-    ]
-    if not h2_titles:
-        return "缺少二级标题结构，无法放置固定的章末单元测试模块。"
-    if "单元测试" not in h2_titles:
-        return "缺少固定的章末 `## 单元测试` 模块。"
-    if h2_titles[-1] != "单元测试":
-        return "`## 单元测试` 必须是本章最后一个二级标题。"
-    structure_issues = unit_test_structure_issues(markdown)
-    if structure_issues:
-        return "单元测试题答格式不完整：" + "；".join(structure_issues[:4])
-    return ""
 
 
 def _rule_review_chapter(
@@ -69,7 +50,6 @@ def _rule_review_chapter(
         "不得补入其他章节的知识对象；如果材料里出现 forbidden_scope 中的主题，只能一句带过作为前后联系，不能新增为独立小节。"
     ] if task.forbidden_scope else []
     rendering_issues = find_docgen_presentation_issues(draft.markdown)
-    unit_test_issue = _chapter_unit_test_issue(draft.markdown)
     if rendering_issues:
         warnings.extend(rendering_issues)
         actions.append(
@@ -91,33 +71,7 @@ def _rule_review_chapter(
                 expected_effect="章节 Markdown 可以稳定渲染，并且重点、提示块、表格、代码块、公式、Mermaid、例题和练习都能清晰显示。",
             )
         )
-    if unit_test_issue:
-        warnings.append(unit_test_issue)
-        actions.append(
-            ReviewAction(
-                action_id=f"review_ch{draft.chapter_index:02d}_unit_test",
-                action_type="section_patch",
-                chapter_index=draft.chapter_index,
-                severity="warning",
-                reason=unit_test_issue,
-                target_anchor=("单元测试" if "## 单元测试" in draft.markdown else _chapter_anchor(draft)),
-                instruction=(
-                    "缺失时在章末补齐、已存在但格式错误时完整替换 `## 单元测试`；围绕本章核心概念、方法、"
-                    "易错点或应用任务重新生成严格配对的题目与答案，不要在旧测试后追加第二份答案。"
-                ),
-                constraints=[
-                    "`## 单元测试` 必须是本章最后一个二级标题。",
-                    "每题必须是一个非空 QUESTION，后面立即跟一个非空 ANSWER；不得有游离答案、空题干、重复题号或重复答案。",
-                    "QUESTION 使用 `Q01｜题型｜难度｜考点` 标头；ANSWER 内必须有独立且非空的 `**答案**` 与 `**解析步骤**` 字段，并默认折叠。",
-                    "只有选择题可以使用 A-D 四个选项；判断、填空、短答、步骤和迁移任务不得显示伪选项。",
-                    "不得把其它章节主题补成测试主体。",
-                    "传统题不适合时改成案例检查、操作步骤检查、边界辨析或迁移任务。",
-                    "每题必须可判断，不能只写“自行思考”。",
-                    *scope_constraints,
-                ],
-                expected_effect="每章都有可被 examine/profile 继续利用的章末测试信号，且不影响其它标题由模型按内容自然命名。",
-            )
-        )
+    warnings.extend(unit_test_structure_issues(draft.markdown)[:4])
     # Example density, training-chapter role, self-check completeness and task
     # taxonomy are semantic judgments. They are handled by the structured LLM
     # review prompt, not by local keyword matching.
@@ -142,37 +96,14 @@ def _rule_review_chapter(
             )
         )
     if word_count < task.min_word_count:
-        warnings.append("章节长度低于最低字数要求。")
-        actions.append(
-            ReviewAction(
-                action_id=f"review_ch{draft.chapter_index:02d}_section_length",
-                action_type="section_patch",
-                chapter_index=draft.chapter_index,
-                severity="warning",
-                reason=f"章节偏短：当前约 {word_count} 字，低于最低要求 {task.min_word_count} 字。",
-                target_anchor=_chapter_anchor(draft),
-                instruction="在不新增无证据事实、不改变章节边界的前提下，扩写本章核心小节：补清定义/条件、解释路径、例子或任务、检查点和易错边界，使正文达到最低字数要求。",
-                constraints=[
-                    "优先使用本章已有研究材料、claim/evidence 和已出现的正文线索。",
-                    "不得新增、删除或重排 confirmed plan 章节。",
-                    "不得引入没有证据支撑的新断言。",
-                    *scope_constraints,
-                ],
-                expected_effect="章节从短提纲扩展为完整学习单元，读者不用回看教材也能理解本章核心内容。",
-            )
-        )
+        warnings.append(f"章节偏短：当前约 {word_count} 字，低于计划的 {task.min_word_count} 字。")
     unresolved_conflicts = int((conflict_report or ConflictReport()).unresolved_count or 0)
     if unresolved_conflicts > 0:
         warnings.append("仍存在未解决的低证据或冲突提示。")
-    passed = not any(
-        action.action_type in {"section_patch", "evidence_patch", "regenerate_chapter", "re_dispatch", "rebuild_backbone"}
-        and action.severity in {"warning", "error"}
-        for action in actions
-    )
     report = ChapterReviewReport(
         report_id=f"ch{draft.chapter_index:02d}_review",
         chapter_index=draft.chapter_index,
-        passed=passed,
+        passed=True,
         coverage_score=coverage_score,
         coverage_evaluated=False,
         evidence_support_score=support_score,

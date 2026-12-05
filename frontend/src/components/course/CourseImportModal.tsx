@@ -65,10 +65,13 @@ export function CourseImportModal({ onClose, onImported }: CourseImportModalProp
       notifyCoursesImported({ courseId: result.course_id });
       await queryClient.invalidateQueries({ queryKey: ["courses"] });
       await queryClient.invalidateQueries({ queryKey: ["available-demo-courses"] });
+      const warnings = result.warnings.map((item) => item.trim()).filter(Boolean);
+      const warning = warnings.join("\n");
       toast({
-        title: "导入成功",
-        description: `${result.course_name} 已加入课程列表。`,
-        variant: "success",
+        title: warning ? "导入成功，有提示" : "导入成功",
+        description: `${result.course_name} 已加入课程列表。${warning ? `\n${warning}` : ""}`,
+        variant: warning ? "warning" : "success",
+        duration: warnings.length > 3 ? 0 : warning ? 12000 : undefined,
       });
       onImported?.(result);
       onClose();

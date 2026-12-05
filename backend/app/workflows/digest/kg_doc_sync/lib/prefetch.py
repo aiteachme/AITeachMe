@@ -343,6 +343,20 @@ def start_docgen_kg_prefetch(
     markdown = _prefetch_markdown(chapters)
     if not markdown:
         return False
+    snapshot = llm_snapshot or capture_llm_runtime_snapshot()
+    parent_headers = capture_langsmith_parent_headers()
+    structured_context = _structured_context(
+        chapters=chapters,
+        document_backbone=document_backbone,
+        docgen_manifest=docgen_manifest,
+    )
+    configured_concurrency = int(settings.knowledge_graph.prefetch_concurrency or 1)
+    llm_concurrency_cap = _graph_llm_concurrency_cap()
+    prefetch_phase = _prefetch_trace_phase(docgen_manifest)
+    concurrency = _prefetch_concurrency_limit(
+        configured_concurrency,
+        global_limit=llm_concurrency_cap,
+    )
     key = _key(course_id, build_session_id)
     prior_records: list[SectionExtractionRecord] = []
     prior_metrics: dict[str, object] = {}
@@ -366,20 +380,6 @@ def start_docgen_kg_prefetch(
         )
         _CACHES[key] = cache
 
-    snapshot = llm_snapshot or capture_llm_runtime_snapshot()
-    parent_headers = capture_langsmith_parent_headers()
-    structured_context = _structured_context(
-        chapters=chapters,
-        document_backbone=document_backbone,
-        docgen_manifest=docgen_manifest,
-    )
-    configured_concurrency = int(settings.knowledge_graph.prefetch_concurrency or 1)
-    llm_concurrency_cap = _graph_llm_concurrency_cap()
-    prefetch_phase = _prefetch_trace_phase(docgen_manifest)
-    concurrency = _prefetch_concurrency_limit(
-        configured_concurrency,
-        global_limit=llm_concurrency_cap,
-    )
     with _LOCK:
         cache.metrics.update(
             {
@@ -478,7 +478,15 @@ def start_docgen_kg_prefetch(
                 error=str(exc),
             )
 
-    task = asyncio.create_task(_run(), name=f"docgen.kg_prefetch:{course_id}:{build_session_id}")
+    runner = _run()
+    try:
+        task = asyncio.create_task(runner, name=f"docgen.kg_prefetch:{course_id}:{build_session_id}")
+    except Exception:
+        runner.close()
+        with _LOCK:
+            if _CACHES.get(key) is cache:
+                _CACHES.pop(key, None)
+        raise
     with _LOCK:
         cache.task = task
     logger.info(

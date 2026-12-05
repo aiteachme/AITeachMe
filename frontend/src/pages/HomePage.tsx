@@ -754,14 +754,15 @@ export function HomePage() {
       setDemoCourseError(null);
       notifyCoursesImported({ courseId: result.course_id });
       queryClient.invalidateQueries({ queryKey: ["courses"] });
-      const warning = result.warnings.find((item) => item.trim())?.trim();
+      const warnings = result.warnings.map((item) => item.trim()).filter(Boolean);
+      const warning = warnings.join("\n");
       toast({
         title: warning ? "导入成功，有提示" : "导入成功",
         description: warning
-          ? `${result.course_name} 已加入左侧课程列表。${warning}`
+          ? `${result.course_name} 已加入左侧课程列表。\n${warning}`
           : `${result.course_name} 已加入左侧课程列表。`,
         variant: warning ? "warning" : "success",
-        duration: warning ? 8000 : undefined,
+        duration: warnings.length > 3 ? 0 : warning ? 12000 : undefined,
       });
     },
     onError: (err: unknown) => {

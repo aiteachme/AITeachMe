@@ -28,7 +28,10 @@ from app.workflows.support.course_shares import (
     revoke_course_share,
 )
 from app.workflows.support.courses import get_course_record
-from app.workflows.support.export_import import spawn_imported_embedding_rebuild_background
+from app.workflows.support.export_import import (
+    schedule_imported_embeddings_with_warnings,
+    spawn_imported_embedding_rebuild_background,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["course-shares"])
 
@@ -208,10 +211,9 @@ async def import_course_share_api(
         user_id=user.user_id,
         new_course_name=body.new_course_name,
     )
-    if spawn_imported_embedding_rebuild_background(
+    schedule_imported_embeddings_with_warnings(
         getattr(request.app.state, "background_task_registry", None),
-        course_id=result.course_id,
-        imported_counts=result.imported_counts,
-    ):
-        result.warnings.append("课程已导入，检索索引正在后台准备，通常几秒内完成。")
+        result,
+        scheduler=spawn_imported_embedding_rebuild_background,
+    )
     return ok_response(result)

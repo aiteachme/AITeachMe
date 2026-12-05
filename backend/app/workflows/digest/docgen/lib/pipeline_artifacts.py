@@ -1062,6 +1062,7 @@ def build_chapters_enhanced(
                 "source_slices": [_source_slice_payload(source_slice) for source_slice in list(getattr(item, "source_slices", []))[:16]],
                 "evidence_ids": evidence_map.get(chapter_index, []),
                 "teaching_outline": outline,
+                "brief_fallback_used": bool(brief and brief.fallback_used),
             }
         )
     return chapters

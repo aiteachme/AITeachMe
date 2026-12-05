@@ -33,6 +33,7 @@ from app.workflows.digest.docgen.lib.models import (
 )
 from app.workflows.digest.docgen.prompts.document_review import build_document_review_messages
 from app.workflows.digest.docgen.lib.quantity_contracts import explicit_chapter_structure_issues
+from app.workflows.digest.docgen.lib.repair import _find_heading_section
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;])\s+|\n+")
 
@@ -281,7 +282,7 @@ def _chapter_quantity_issues(
             chapter.markdown, task.quantity_constraints, include_unit_test=True,
         ):
             issues.append({
-                "severity": "error", "chapter_index": chapter.chapter_index,
+                "severity": "warning", "chapter_index": chapter.chapter_index,
                 "issue_type": "explicit_quantity", "detail": detail,
             })
     return issues
@@ -292,9 +293,8 @@ def review_document_consistency(
     reviewed_chapters: list[ReviewedChapterDraft],
     document_backbone: DocumentBackbone,
     expected_chapter_count: int,
-    chapter_tasks: list[dict[str, Any]] | None = None,
 ) -> DocumentConsistencyReport:
-    issues: list[dict[str, object]] = list(_chapter_quantity_issues(reviewed_chapters, chapter_tasks))
+    issues: list[dict[str, object]] = []
     if expected_chapter_count and len(reviewed_chapters) != expected_chapter_count:
         issues.append(
             {
@@ -400,7 +400,6 @@ async def review_document_consistency_with_llm(
         reviewed_chapters=reviewed_chapters,
         document_backbone=document_backbone,
         expected_chapter_count=expected_chapter_count,
-        chapter_tasks=chapter_tasks,
     )
     messages = build_document_review_messages(
         digest_mode=digest_mode,
@@ -471,20 +470,32 @@ def build_merge_review_report(
 
     del plan
     issues = [
-        MergeReviewIssue(**item, suggestion="保留用户的明确数量合同，修复对应章节后再发布。")
+        MergeReviewIssue(**item, suggestion="请核对该章节的数量和题答格式。")
         for item in _chapter_quantity_issues(enhanced_chapters, chapter_tasks)
     ]
+    chapters_by_index = {chapter.chapter_index: chapter for chapter in enhanced_chapters}
     for action in review_actions or []:
         if action.severity == "error" and action.status != "applied":
+            chapter = chapters_by_index.get(action.chapter_index) if action.chapter_index is not None else None
+            has_target = (
+                chapter is not None
+                and action.action_type != "record_only"
+                and _find_heading_section(chapter.markdown, anchor=action.target_anchor, chapter_title=chapter.title) is not None
+            )
+            detail = action.reason or action.instruction or "请核对本章内容。"
+            if has_target:
+                anchor = action.target_anchor.lstrip("#").strip()
+                detail = f"第 {action.chapter_index} 章「{anchor}」待修复。{detail}"
             issues.append(MergeReviewIssue(
-                severity="error", chapter_index=action.chapter_index,
-                issue_type="unresolved_review_error", detail=action.reason or action.instruction,
-                suggestion="修复尚未解决的审核错误后再发布。",
+                severity="error" if has_target else "warning",
+                chapter_index=action.chapter_index,
+                issue_type="unresolved_review_error", detail=detail,
+                suggestion="修复对应小节后再发布。" if has_target else "请核对自动复核意见。",
             ))
     if len(enhanced_chapters) != expected_chapter_count:
         issues.append(
             MergeReviewIssue(
-                severity="warning",
+                severity="error",
                 issue_type="chapter_count",
                 detail=f"增强章节数 {len(enhanced_chapters)} 与计划章节数 {expected_chapter_count} 不一致。",
                 suggestion="检查失败章节并决定是否重新生成。",

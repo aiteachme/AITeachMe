@@ -1,24 +1,30 @@
 from __future__ import annotations
 
 import io
+import json
+import zipfile
 from collections.abc import Generator
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.api import chats as chats_api
 from app.api import deps
 from app.api import export_import as export_import_api
 from app.api import user_files as user_files_api
 from app.api.deps import CurrentUserContext
-from app.models import ChatMessage, ChatSession, IngestStatus, RawFile, TaskStatus
+from app.models import ChatMessage, ChatSession, Course, IngestStatus, RawFile, TaskStatus
 from app.repositories.chats_repo import create_chat_message
 from app.schemas.export_import import CoursePackageItem, ImportResultData
 from app.utils.course import GLOBAL_COURSE
+from app.workflows.support.export_import import exports as export_workflow
+from app.workflows.support.export_import import imports as import_workflow
 
 
 @pytest.fixture
@@ -199,6 +205,162 @@ def test_import_course_upload_accepts_atmx_filename(monkeypatch: pytest.MonkeyPa
 
     assert response.status_code == 200
     assert response.json()["data"]["course_id"] == "course_import_api"
+
+
+@pytest.mark.parametrize("source", ["upload", "demo"])
+def test_import_reports_success_when_background_index_scheduling_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: str,
+) -> None:
+    """A committed course must not be reported as a failed import."""
+
+    package = io.BytesIO()
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("manifest.json", json.dumps({
+            "format_version": "1.0",
+            "course": {"course_id": "course_source123456", "name": "测试课程"},
+        }, ensure_ascii=False))
+        archive.writestr("db/course.json", json.dumps({
+            "records": [{"id": "course_source123456", "name": "测试课程"}],
+        }, ensure_ascii=False))
+    package_bytes = package.getvalue()
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine)
+    app = FastAPI()
+    app.include_router(export_import_api.router)
+
+    def override_get_db() -> Generator[Session, None, None]:
+        with Session(engine, expire_on_commit=False) as session:
+            yield session
+
+    def override_current_user_context() -> CurrentUserContext:
+        return CurrentUserContext(user_id="api-user", email=None, is_local=True)
+
+    app.dependency_overrides[deps.get_db] = override_get_db
+    app.dependency_overrides[deps.get_current_user_context] = override_current_user_context
+    monkeypatch.setattr(import_workflow, "get_content_store", lambda: SimpleNamespace())
+    monkeypatch.setattr(export_workflow, "get_content_store", lambda: SimpleNamespace())
+    monkeypatch.setattr(import_workflow, "ensure_published_knowledge_manifest", lambda *args, **kwargs: None)
+
+    def fail_to_schedule(*args: Any, **kwargs: Any) -> bool:
+        raise RuntimeError("background task registry unavailable")
+
+    monkeypatch.setattr(export_import_api, "spawn_imported_embedding_rebuild_background", fail_to_schedule)
+    if source == "demo":
+        demo_package = tmp_path / "demo.atmx"
+        demo_package.write_bytes(package_bytes)
+        monkeypatch.setattr(
+            export_import_api, "download_course_package", lambda identifier: (demo_package, "demo.atmx"),
+        )
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        if source == "upload":
+            response = client.post(
+                "/api/v1/courses/import",
+                files={"file": ("course.atmx", package_bytes, "application/octet-stream")},
+            )
+        else:
+            response = client.post("/api/v1/demo-courses/demo/import", json={})
+
+    with Session(engine) as session:
+        courses = session.exec(select(Course)).all()
+    assert response.status_code == 200
+    assert len(courses) == 1
+    assert response.json()["data"]["course_id"] == courses[0].id
+    assert "检索索引" in response.json()["data"]["warnings"][0]
+
+
+@pytest.mark.parametrize("source", ["upload", "demo"])
+def test_import_reports_success_when_temporary_file_cleanup_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str,
+) -> None:
+    package = io.BytesIO()
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("manifest.json", json.dumps({
+            "format_version": "1.0", "course": {"course_id": "course_source123456", "name": "测试课程"},
+        }, ensure_ascii=False))
+        archive.writestr("db/course.json", json.dumps({"records": [{"id": "course_source123456", "name": "测试课程"}]}))
+    package_bytes = package.getvalue()
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    SQLModel.metadata.create_all(engine)
+    app = FastAPI()
+    app.include_router(export_import_api.router)
+
+    def override_get_db() -> Generator[Session, None, None]:
+        with Session(engine, expire_on_commit=False) as session:
+            yield session
+
+    app.dependency_overrides[deps.get_db] = override_get_db
+    app.dependency_overrides[deps.get_current_user_context] = lambda: CurrentUserContext(
+        user_id="api-user", email=None, is_local=True,
+    )
+    monkeypatch.setattr(import_workflow, "get_content_store", lambda: SimpleNamespace())
+    monkeypatch.setattr(export_workflow, "get_content_store", lambda: SimpleNamespace())
+    monkeypatch.setattr(import_workflow, "ensure_published_knowledge_manifest", lambda *args, **kwargs: None)
+    monkeypatch.setattr(export_import_api, "spawn_imported_embedding_rebuild_background", lambda *args, **kwargs: False)
+
+    captured: dict[str, Path] = {}
+    original_copy = export_import_api._copy_upload_to_temp_file
+    original_unlink = Path.unlink
+
+    async def capture_copy(file: Any, target_path: Path) -> None:
+        captured["path"] = target_path
+        await original_copy(file, target_path)
+
+    def fail_import_file_cleanup(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == captured.get("path"):
+            raise PermissionError("synthetic cleanup failure")
+        original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(export_import_api, "_copy_upload_to_temp_file", capture_copy)
+    if source == "demo":
+        captured["path"] = tmp_path / "demo.atmx"
+        captured["path"].write_bytes(package_bytes)
+        monkeypatch.setattr(export_import_api, "download_course_package", lambda identifier: (captured["path"], "demo.atmx"))
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", fail_import_file_cleanup)
+            with TestClient(app, raise_server_exceptions=False) as client:
+                if source == "upload":
+                    response = client.post(
+                        "/api/v1/courses/import", files={"file": ("course.atmx", package_bytes, "application/octet-stream")},
+                    )
+                else:
+                    response = client.post("/api/v1/demo-courses/demo/import", json={})
+        with Session(engine) as session:
+            courses = session.exec(select(Course)).all()
+        assert response.status_code == 200
+        assert len(courses) == 1
+        assert response.json()["data"]["course_id"] == courses[0].id
+    finally:
+        if "path" in captured:
+            original_unlink(captured["path"], missing_ok=True)
+        engine.dispose()
+
+
+def test_import_warns_when_chunks_exist_but_index_was_not_scheduled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = FastAPI()
+    app.include_router(export_import_api.router)
+    app.dependency_overrides[deps.get_db] = lambda: object()
+    app.dependency_overrides[deps.get_current_user_context] = lambda: CurrentUserContext(
+        user_id="api-user", email=None, is_local=True,
+    )
+    monkeypatch.setattr(export_import_api, "import_course", lambda *args, **kwargs: ImportResultData(
+        course_id="course_import_api", course_name="测试课程", imported_counts={"retrieval_chunk": 1},
+    ))
+    monkeypatch.setattr(export_import_api, "spawn_imported_embedding_rebuild_background", lambda *args, **kwargs: False)
+    with TestClient(app) as client:
+        response = client.post("/api/v1/courses/import", files={"file": ("course.atmx", b"package")})
+    assert response.status_code == 200
+    assert "检索索引未启动" in response.json()["data"]["warnings"][0]
 
 
 def test_user_file_detail_returns_single_file_markdown(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -15,6 +15,7 @@ from app.workflows.support.export_import.exports import (
 from app.workflows.support.export_import.imports import (
     cleanup_imported_course_artifacts,
     import_course,
+    schedule_imported_embeddings_with_warnings,
     spawn_imported_embedding_rebuild_background,
 )
 
@@ -29,5 +30,6 @@ __all__ = [
     "import_course",
     "list_available_courses",
     "preview_export",
+    "schedule_imported_embeddings_with_warnings",
     "spawn_imported_embedding_rebuild_background",
 ]

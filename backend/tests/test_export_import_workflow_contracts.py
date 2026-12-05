@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime
 import hashlib
+import io
 import json
 import zipfile
 from pathlib import Path
@@ -27,13 +28,14 @@ from app.models import (
     KnowledgeUnit,
     MasteryDrillAttempt,
     MasteryDrillSession,
+    QuestionKnowledgeUnitLink,
     QuestionTemplate,
     QuestionTypeRegistry,
     RawFile,
     RetrievalChunk,
 )
 from app.schemas.export_import import ExportOptions, ImportOptions
-from app.shared.infra.exceptions import InvalidImportPackageError
+from app.shared.infra.exceptions import AITeachMeError, InvalidImportPackageError
 from app.workflows.support import course_shares as course_shares_module
 from app.shared.infra.storage import build_course_storage_scope
 from app.utils.time import utcnow
@@ -59,6 +61,8 @@ class _FakeStore:
         self.read_keys: list[str] = []
 
     def list_prefix(self, prefix: str) -> list[str]:
+        if "/files/" in prefix:
+            return sorted(key for key in self.writes if key.startswith(prefix))
         return [
             f"{prefix.rstrip('/')}/cover.png",
             f"{prefix.rstrip('/')}/{PUBLISHED_COVER_FILENAME}",
@@ -104,6 +108,9 @@ class _FakeStore:
 
     def write_bytes(self, key: str, data: bytes) -> None:
         self.writes[key] = data
+
+    def exists(self, key: str) -> bool:
+        return key in self.writes
 
     def delete_prefix(self, prefix: str) -> int:
         self.writes = {key: value for key, value in self.writes.items() if not key.startswith(prefix)}
@@ -1033,6 +1040,7 @@ def test_import_course_remaps_ids_and_restores_docgen_assets(
         shared_asset_key = f"users/user-2/courses/{IMPORTED_COURSE_ID}/assets/docgen/figure.png"
         assert export_import_store.writes[shared_asset_key] == _VALID_PNG_BYTES
         assert not any(key.endswith(("active.html", "vector.svg", "fake.png")) for key in export_import_store.writes)
+        assert any("3 个图示或附件" in warning for warning in result.warnings)
     finally:
         package_path.unlink(missing_ok=True)
         if reexport_path is not None:
@@ -1756,5 +1764,403 @@ def test_course_content_can_be_exported_without_retired_types_and_imported(
             options=ImportOptions(rebuild_embeddings=False), user_id="user-2")
         assert session.get(Course, result.course_id) is not None
         assert result.imported_counts.get("question_type_registry", 0) == 0
+    finally:
+        package.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("include_chat", [False, True])
+@pytest.mark.parametrize("include_profile", [False, True])
+def test_export_profile_and_planner_data_follow_options(
+    session: Session,
+    export_import_store: _FakeStore,
+    monkeypatch: pytest.MonkeyPatch,
+    include_chat: bool,
+    include_profile: bool,
+) -> None:
+    from app.repositories.confirmed_plan_repo import get_confirmed_plan_by_session
+    from app.workflows.digest.common.contracts import DigestConfirmedPlanContract
+
+    _seed_course_graph(session)
+    course = session.get(Course, COURSE_ID)
+    course.profile_json = json.dumps({"mastery": "private-profile"})
+    planner = session.get(ChatSession, "session-1")
+    confirmed = dict(planner.meta_json["confirmed_plan"])
+    confirmed["plan_json"] = {
+        "course_name": "Linear Algebra",
+        "chapters": [{"chapter_index": 1, "title": "Matrices"}],
+        "diagnose": [{"question": "基础如何？", "answer": "private-answer"}],
+        "diagnose_status": "answered",
+        "diagnose_note": "private-note",
+        "docgen_history_brief": "private-transcript",
+        "planner_context": {"docgen_history_brief": "private-transcript"},
+    }
+    planner.meta_json = {"confirmed_plan": confirmed}
+    session.add(course)
+    session.add(planner)
+    session.commit()
+    original_meta = json.loads(json.dumps(planner.meta_json))
+    original_profile = course.profile_json
+
+    package = export_module.export_course(
+        session,
+        course_id=COURSE_ID,
+        options=ExportOptions(
+            include_chat_history=include_chat,
+            include_profile=include_profile,
+            include_exam_history=False,
+        ),
+    )
+    try:
+        with zipfile.ZipFile(package) as archive:
+            exported_course = json.loads(archive.read("db/course.json"))["records"][0]
+            exported_planner = json.loads(archive.read("db/chat_session.json"))["records"][0]
+        exported_plan = exported_planner["meta_json"]["confirmed_plan"]["plan_json"]
+        assert exported_course["profile_json"] == (original_profile if include_profile else "{}")
+        assert ("private-transcript" in json.dumps(exported_planner)) is include_chat
+        keep_diagnosis = include_chat or include_profile
+        assert ("private-answer" in json.dumps(exported_plan)) is keep_diagnosis
+        assert ("private-note" in json.dumps(exported_plan)) is keep_diagnosis
+        assert course.profile_json == original_profile
+        assert planner.meta_json == original_meta
+
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        SQLModel.metadata.create_all(engine)
+        monkeypatch.setattr(import_module, "_create_unique_course_id", lambda _session: IMPORTED_COURSE_ID)
+        with Session(engine, expire_on_commit=False) as target:
+            import_module.import_course(
+                target, file_path=package, options=ImportOptions(rebuild_embeddings=False), user_id="user-2",
+            )
+            imported_session = target.exec(
+                select(ChatSession).where(ChatSession.course_id == IMPORTED_COURSE_ID)
+            ).one()
+            imported_plan = get_confirmed_plan_by_session(
+                target, course_id=IMPORTED_COURSE_ID, planner_session_id=imported_session.id, user_id="user-2",
+            )
+            assert imported_plan is not None
+            contract = DigestConfirmedPlanContract.model_validate(imported_plan.plan_json)
+            assert contract.chapters[0].title == "Matrices"
+            assert bool(contract.diagnose) is keep_diagnosis
+        engine.dispose()
+    finally:
+        package.unlink(missing_ok=True)
+
+
+def test_course_package_sanitizes_metadata_and_restores_source_images_and_evidence(
+    session: Session,
+    export_import_store: _FakeStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_course_graph(session)
+    file_scope = export_import_store.user_file_scope(user_id="user-1")
+    asset_prefix = file_scope.asset_prefix(file_id="file-source", filename="资料.pdf")
+    raw_file = RawFile(
+        id="file-source", user_id="user-1", filename="资料.pdf", filetype="pdf",
+        file_path="source.pdf", asset_dir=asset_prefix.rstrip("/"), status="completed",
+        markdown_content="![图片](../assets/image.png)",
+        parse_metadata_json=json.dumps({"mineru": {"api_token": "secret-token", "model_version": "vlm"}}),
+        parse_metadata="unstructured-secret-token",
+    )
+    session.add(raw_file)
+    session.add(CourseFileLink(course_id=COURSE_ID, user_id="user-1", file_id=raw_file.id))
+    chunk = RetrievalChunk(
+        id=77, course_id=COURSE_ID, file_id=raw_file.id, title="资料", level=1,
+        header_path="[]", chunk_index=0, content="资料正文",
+    )
+    session.add(chunk)
+    session.flush()
+    evidence = json.dumps([{"file_id": raw_file.id, "chunk_id": chunk.id, "quote_text": "资料正文"}])
+    node = session.exec(select(KnowledgeUnit).where(KnowledgeUnit.course_id == COURSE_ID)).first()
+    edge = session.exec(select(KnowledgeEdge).where(KnowledgeEdge.course_id == COURSE_ID)).one()
+    node.evidence_refs_json = evidence
+    edge.evidence_refs_json = evidence
+    planner = session.get(ChatSession, "session-1")
+    planner.meta_json = {
+        **planner.meta_json,
+        "user_prompt": "未确认的私人输入",
+        "latest_summary": "私人草稿摘要",
+        "confirmed_plan_history": [{"user_prompt": "旧方案隐私"}],
+    }
+    session.add(node)
+    session.add(edge)
+    session.add(planner)
+    session.commit()
+    export_import_store.writes[f"{asset_prefix}image.png"] = _VALID_PNG_BYTES
+    export_import_store.writes[f"{asset_prefix}unsafe.svg"] = b"<svg><script/></svg>"
+
+    package = export_module.export_course(
+        session, course_id=COURSE_ID,
+        options=ExportOptions(include_chat_history=False, include_exam_history=False, include_profile=False),
+    )
+    try:
+        with zipfile.ZipFile(package) as archive:
+            exported_raw = json.loads(archive.read("db/raw_file.json"))["records"][0]
+            exported_planner = json.loads(archive.read("db/chat_session.json"))["records"][0]
+            assert "secret-token" not in json.dumps(exported_raw)
+            assert json.loads(exported_raw["parse_metadata_json"])["mineru"]["model_version"] == "vlm"
+            assert "私人" not in json.dumps(exported_planner, ensure_ascii=False)
+            assert "db/chat_message.json" not in archive.namelist()
+            assert any(name.endswith("/image.png") for name in archive.namelist())
+        assert "secret-token" in raw_file.parse_metadata_json
+
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        SQLModel.metadata.create_all(engine)
+        monkeypatch.setattr(import_module, "_create_unique_course_id", lambda _session: IMPORTED_COURSE_ID)
+        with Session(engine, expire_on_commit=False) as target:
+            result = import_module.import_course(
+                target, file_path=package, options=ImportOptions(rebuild_embeddings=False), user_id="user-2",
+            )
+            imported_file = target.exec(select(RawFile).where(RawFile.user_id == "user-2")).one()
+            imported_chunk = target.exec(select(RetrievalChunk).where(RetrievalChunk.course_id == IMPORTED_COURSE_ID)).one()
+            imported_node = target.exec(
+                select(KnowledgeUnit).where(KnowledgeUnit.course_id == IMPORTED_COURSE_ID, KnowledgeUnit.canonical_name == "Matrices")
+            ).one()
+            imported_edge = target.exec(select(KnowledgeEdge).where(KnowledgeEdge.course_id == IMPORTED_COURSE_ID)).one()
+            for item in (imported_node, imported_edge):
+                ref = json.loads(item.evidence_refs_json)[0]
+                assert ref["file_id"] == imported_file.id
+                assert ref["chunk_id"] == imported_chunk.id
+                assert ref["chunk_id"] != chunk.id
+            assert export_import_store.writes[f"{imported_file.asset_dir}/image.png"] == _VALID_PNG_BYTES
+            assert f"{imported_file.asset_dir}/unsafe.svg" not in export_import_store.writes
+            assert any("资料图片或附件" in warning for warning in result.warnings)
+        engine.dispose()
+    finally:
+        package.unlink(missing_ok=True)
+
+
+def test_legacy_subject_package_restores_content_assets_links_and_retrieval(
+    session: Session, export_import_store: _FakeStore, tmp_path: Path,
+) -> None:
+    legacy_id = "subj_legacy123"
+    package = tmp_path / "legacy.atmx"
+    tables = {
+        "subject": [{"id": 1, "slug": legacy_id, "name": "旧课程"}],
+        "raw_file": [{
+            "id": 42, "uid": "old-file", "subject": legacy_id, "filename": "资料.pdf",
+            "filetype": "pdf", "file_path": "old.pdf", "status": "completed", "markdown_content": "# 资料\n\n资料正文",
+        }],
+        "knowledge_document": [{
+            "id": 10, "subject": legacy_id, "chapter_index": 1, "title": "章节",
+            "markdown_content": "# 章节\n\n课程正文", "is_current": True, "status": "published",
+        }],
+        "knowledge_unit": [{
+            "id": 11, "subject": legacy_id, "knowledge_unit_type": "concept",
+            "canonical_name": "知识点", "normalized_name": "知识点",
+        }],
+        "question_template": [{
+            "id": 20, "subject": legacy_id, "question_type": "single_choice", "difficulty": "easy",
+            "stem": "题目", "stem_hash": "old-stem", "answer": "A", "explanation": "解释",
+            "knowledge_unit_refs_json": json.dumps([{"knowledge_unit_id": 11, "coverage_weight": 0.7}]),
+        }],
+        "exam_paper": [{"id": 30, "subject": legacy_id, "exam_mode": "practice"}],
+        "exam_paper_item": [{
+            "id": 40, "exam_paper_id": 30, "question_template_id": 20, "item_order": 1,
+            "stem_snapshot": "题目", "answer_snapshot": "A", "explanation_snapshot": "解释",
+            "difficulty": "easy", "question_type": "single_choice", "knowledge_unit_id": 11,
+        }],
+    }
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("manifest.json", json.dumps({
+            "format_version": "1.0", "subject": {"slug": legacy_id, "name": "旧课程"},
+        }, ensure_ascii=False))
+        for name, records in tables.items():
+            archive.writestr(f"db/{name}.json", json.dumps({"records": records}, ensure_ascii=False))
+        archive.writestr("files/raw_files/42.pdf", b"%PDF-synthetic")
+        archive.writestr("files/raw_markdowns/42.md", "# 资料\n\n资料正文")
+        archive.writestr("files/assets/42/image.png", _VALID_PNG_BYTES)
+        archive.writestr("files/assets/docgen/interactive.html", "<script>untrusted()</script>")
+
+    result = import_module.import_course(
+        session, file_path=package, options=ImportOptions(rebuild_embeddings=False), user_id="legacy-user",
+    )
+    imported_file = session.exec(select(RawFile).where(RawFile.filename == "资料.pdf")).one()
+    assert session.exec(select(CourseFileLink).where(CourseFileLink.course_id == result.course_id)).one().file_id == imported_file.id
+    assert export_import_store.writes[imported_file.file_path] == b"%PDF-synthetic"
+    assert export_import_store.writes[f"{imported_file.asset_dir}/image.png"] == _VALID_PNG_BYTES
+    assert result.imported_counts["raw_file"] == 2
+    assert result.imported_counts["retrieval_chunk"] > 0
+    links = session.exec(select(QuestionKnowledgeUnitLink)).all()
+    assert len(links) == 2
+    assert {link.coverage_weight for link in links} == {0.7, 1.0}
+    assert any("图示或附件" in warning for warning in result.warnings)
+    assert not any(key.endswith("interactive.html") for key in export_import_store.writes)
+
+
+def test_import_does_not_overwrite_reused_library_file_assets(
+    session: Session, export_import_store: _FakeStore, tmp_path: Path,
+) -> None:
+    file_scope = export_import_store.user_file_scope(user_id="target-user")
+    existing_prefix = file_scope.asset_prefix(file_id="existing-file", filename="资料.pdf")
+    session.add(RawFile(
+        id="existing-file", user_id="target-user", origin_course_id="course_existing123",
+        filename="资料.pdf", filetype="pdf", file_path="existing.pdf", status="completed",
+        content_hash="same-hash", file_size_bytes=123, asset_dir=existing_prefix.rstrip("/"),
+    ))
+    session.commit()
+    export_import_store.writes[f"{existing_prefix}present.png"] = _VALID_PNG_BYTES
+    package = _write_import_fixture(tmp_path, {
+        "course": [{"id": COURSE_ID, "name": "导入课程"}],
+        "raw_file": [{
+            "id": "old-file", "filename": "资料.pdf", "filetype": "pdf", "file_path": "old.pdf",
+            "status": "completed", "content_hash": "same-hash", "file_size_bytes": 123,
+        }],
+        "course_file": [{"id": 1, "file_id": "old-file"}],
+    })
+    segment = export_module.build_file_storage_segment(file_id="old-file", filename="资料.pdf")
+    with zipfile.ZipFile(package, "a") as archive:
+        archive.writestr(f"files/assets/{segment}/present.png", b"\x89PNG\r\n\x1a\nnew-content")
+        archive.writestr(f"files/assets/{segment}/missing.png", _VALID_PNG_BYTES)
+
+    result = import_module.import_course(
+        session, file_path=package, options=ImportOptions(rebuild_embeddings=False), user_id="target-user",
+    )
+    assert session.exec(select(CourseFileLink).where(CourseFileLink.course_id == result.course_id)).one().file_id == "existing-file"
+    assert export_import_store.writes[f"{existing_prefix}present.png"] == _VALID_PNG_BYTES
+    assert f"{existing_prefix}missing.png" not in export_import_store.writes
+    assert any("复用的资料缺少 1 个图片" in warning for warning in result.warnings)
+
+
+def test_import_marks_unfinished_source_without_original_as_failed(
+    session: Session, export_import_store: _FakeStore, tmp_path: Path,
+) -> None:
+    del export_import_store
+    package = _write_import_fixture(tmp_path, {
+        "course": [{"id": COURSE_ID, "name": "课程"}],
+        "raw_file": [{
+            "id": "unfinished", "filename": "资料.pdf", "filetype": "pdf", "file_path": "old.pdf",
+            "status": "processing", "ingest_status": "fast_parsing", "image_count": 1,
+            "parse_metadata_json": json.dumps({"paddle_ocr": {"api_token": "do-not-import"}}),
+        }],
+        "course_file": [{"id": 1, "file_id": "unfinished"}],
+    })
+    result = import_module.import_course(
+        session, file_path=package, options=ImportOptions(rebuild_embeddings=False), user_id="user-2",
+    )
+    raw_file = session.exec(select(RawFile).where(RawFile.user_id == "user-2")).one()
+    assert raw_file.status == "failed"
+    assert raw_file.ingest_status == "failed"
+    assert "重新上传" in raw_file.error_message
+    assert "do-not-import" not in raw_file.parse_metadata_json
+    assert any("尚未解析完成" in warning for warning in result.warnings)
+    assert any("解析图片未包含" in warning for warning in result.warnings)
+
+
+def test_import_succeeds_when_extraction_directory_cleanup_fails(
+    session: Session, export_import_store: _FakeStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del export_import_store
+    package = _write_import_fixture(tmp_path, {"course": [{"id": COURSE_ID, "name": "课程"}]})
+    extraction_dir = tmp_path / "extracted"
+    extraction_dir.mkdir()
+
+    class FailingTemporaryDirectory:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.name = str(extraction_dir)
+
+        def cleanup(self) -> None:
+            raise PermissionError("synthetic cleanup failure")
+
+    monkeypatch.setattr(import_module.tempfile, "TemporaryDirectory", FailingTemporaryDirectory)
+    result = import_module.import_course(
+        session, file_path=package, options=ImportOptions(rebuild_embeddings=False), user_id="user-2",
+    )
+    assert session.get(Course, result.course_id) is not None
+
+
+def test_import_discards_evidence_when_source_was_not_exported(
+    session: Session, export_import_store: _FakeStore, tmp_path: Path,
+) -> None:
+    del export_import_store
+    package = _write_import_fixture(tmp_path, {
+        "course": [{"id": COURSE_ID, "name": "课程"}],
+        "knowledge_unit": [{
+            "id": 11, "knowledge_unit_type": "concept", "canonical_name": "知识点", "normalized_name": "知识点",
+            "evidence_refs_json": json.dumps([{"file_id": "missing", "chunk_id": 12}]),
+        }],
+    })
+    result = import_module.import_course(
+        session, file_path=package, options=ImportOptions(rebuild_embeddings=False), user_id="user-2",
+    )
+    node = session.exec(select(KnowledgeUnit).where(KnowledgeUnit.course_id == result.course_id)).one()
+    assert json.loads(node.evidence_refs_json) == []
+    assert any("证据引用缺少资料或切片" in warning for warning in result.warnings)
+
+
+def test_export_rejects_source_image_that_cannot_be_imported(
+    session: Session, export_import_store: _FakeStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_course_graph(session)
+    prefix = export_import_store.user_file_scope(user_id="user-1").asset_prefix(
+        file_id="file-image", filename="资料.pdf",
+    )
+    session.add(RawFile(
+        id="file-image", user_id="user-1", filename="资料.pdf", filetype="pdf", file_path="raw.pdf",
+        asset_dir=prefix.rstrip("/"), status="completed",
+    ))
+    session.add(CourseFileLink(course_id=COURSE_ID, user_id="user-1", file_id="file-image"))
+    session.commit()
+    export_import_store.writes[f"{prefix}image.png"] = _VALID_PNG_BYTES
+    monkeypatch.setattr(export_module, "MAX_IMPORTED_ASSET_BYTES", 8)
+    with pytest.raises(AITeachMeError) as exc:
+        export_module.export_course(session, course_id=COURSE_ID)
+    assert exc.value.status_code == 413
+    assert exc.value.error_code == "EXPORT_PACKAGE_TOO_LARGE"
+
+
+def test_source_images_roundtrip_through_s3_storage_interface(
+    session: Session, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.shared.infra.storage.content_store import ContentStore
+    from app.shared.infra.storage.s3_store import S3ArtifactStore
+
+    class MemoryS3Client:
+        def __init__(self) -> None:
+            self.objects: dict[str, bytes] = {}
+
+        def list_objects_v2(self, **kwargs: Any) -> dict[str, Any]:
+            return {"Contents": [
+                {"Key": key, "Size": len(value)}
+                for key, value in self.objects.items() if key.startswith(kwargs["Prefix"])
+            ], "IsTruncated": False}
+
+        def get_object(self, **kwargs: Any) -> dict[str, Any]:
+            return {"Body": io.BytesIO(self.objects[kwargs["Key"]])}
+
+        def put_object(self, **kwargs: Any) -> None:
+            self.objects[kwargs["Key"]] = kwargs["Body"]
+
+    client = MemoryS3Client()
+    s3 = object.__new__(S3ArtifactStore)
+    s3._bucket = "test-bucket"
+    s3._call_with_refresh = lambda handler: handler(client)
+
+    async def run_sync(handler: Any, *args: Any, **kwargs: Any) -> Any:
+        return handler(*args, **kwargs)
+
+    s3._run_sync = run_sync
+    store = ContentStore(s3)
+    monkeypatch.setattr(export_module, "get_content_store", lambda: store)
+    monkeypatch.setattr(import_module, "get_content_store", lambda: store)
+    monkeypatch.setattr(export_module, "is_cloud_mode", lambda: True)
+    monkeypatch.setattr(import_module, "ensure_published_knowledge_manifest", lambda *args, **kwargs: None)
+    session.add(Course(id=COURSE_ID, user_id="source-user", name="课程"))
+    prefix = store.user_file_scope(user_id="source-user").asset_prefix(file_id="file-source", filename="资料.pdf")
+    session.add(RawFile(
+        id="file-source", user_id="source-user", filename="资料.pdf", filetype="pdf", file_path="raw.pdf",
+        asset_dir=prefix.rstrip("/"), status="completed", markdown_content="![图片](../assets/image.png)",
+    ))
+    session.add(CourseFileLink(course_id=COURSE_ID, user_id="source-user", file_id="file-source"))
+    session.commit()
+    client.objects[f"{prefix}image.png"] = _VALID_PNG_BYTES
+
+    package = export_module.export_course(session, course_id=COURSE_ID, options=ExportOptions(include_knowledge_docs=False))
+    try:
+        result = import_module.import_course(
+            session, file_path=package, options=ImportOptions(rebuild_embeddings=False), user_id="target-user",
+        )
+        imported_file = session.exec(select(RawFile).where(RawFile.user_id == "target-user")).one()
+        assert result.imported_counts["raw_file"] == 1
+        assert imported_file.storage_backend == "s3"
+        assert client.objects[f"{imported_file.asset_dir}/image.png"] == _VALID_PNG_BYTES
     finally:
         package.unlink(missing_ok=True)

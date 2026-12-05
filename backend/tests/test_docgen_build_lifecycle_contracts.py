@@ -150,6 +150,77 @@ def _confirmed_plan(*, status: str = "confirmed") -> ConfirmedBuildPlan:
     )
 
 
+def test_continue_build_keeps_checkpoints_and_rejects_changed_sources(session, monkeypatch, tmp_path):
+    from app.shared.infra.exceptions import AITeachMeError
+    from app.shared.infra.storage.content_store import ContentStore
+    from app.shared.infra.storage.local_store import LocalArtifactStore
+
+    course = _seed_course_and_files(session)
+    plan = _confirmed_plan()
+    scope = build_course_storage_scope(user_id=USER_ID, course_id=COURSE_ID)
+    monkeypatch.setattr("app.shared.infra.storage.local_store.get_runtime_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(build_store, "get_runtime_data_dir", lambda: tmp_path)
+    store = ContentStore(LocalArtifactStore())
+    monkeypatch.setattr(build_lifecycle, "get_content_store", lambda: store)
+    monkeypatch.setattr(build_store, "get_content_store", lambda: store)
+    monkeypatch.setattr(build_lifecycle, "get_confirmed_build_plan", lambda *args, **kwargs: plan)
+    monkeypatch.setattr(build_lifecycle, "inspect_course_build_precheck", lambda *args, **kwargs: None)
+    monkeypatch.setattr(build_lifecycle, "resolve_course_build_vector_status", lambda *args, **kwargs: CourseVectorStatusResponse(mode="disabled"))
+
+    def trigger(resume=False):
+        return build_lifecycle.trigger_docgen_build(
+            session, course=course, user_id=USER_ID, file_ids=None, prompt=None,
+            embedding_resolution=None, confirmed_plan_id="plan-1", resume_build=resume,
+        )
+
+    first, _, group = trigger()
+    assert first.resume_checkpoint_id
+    active = build_store.read_knowledge_build_status(COURSE_ID, course_scope=scope)
+    assert build_lifecycle._project_interrupted_docgen_status(
+        active, course_id=COURSE_ID, session=session, course_scope=scope,
+    ).status == "accepted"
+    build_store.upsert_knowledge_build_chapter_preview(
+        COURSE_ID, requested_at=first.requested_at, build_group_id=group,
+        chapter_preview={"chapter_index": 1, "title": "矩阵", "status": "generated", "excerpt": "已完成内容"},
+        course_scope=scope,
+    )
+    build_store.update_knowledge_build_lane_status(
+        COURSE_ID, lane="docgen", course_scope=scope, requested_at=first.requested_at,
+        build_group_id=group, status="failed", stage="failed",
+    )
+    build_store.release_knowledge_build_lock(COURSE_ID, build_group_id=group, course_scope=scope)
+    assert build_store.read_knowledge_build_status(COURSE_ID, course_scope=scope).chapter_previews[0]["excerpt"] == "已完成内容"
+    interrupted = active.model_copy(update={"status": "running"})
+    projected = build_lifecycle._project_interrupted_docgen_status(
+        interrupted, course_id=COURSE_ID, session=session, course_scope=scope,
+    )
+    assert projected.status == "failed" and "可以继续" in projected.error_message
+
+    continued, _, resumed_group = trigger(resume=True)
+    assert continued.resume_checkpoint_id == first.resume_checkpoint_id
+    assert build_store.read_knowledge_build_status(COURSE_ID, course_scope=scope).chapter_previews[0]["excerpt"] == "已完成内容"
+    build_store.update_knowledge_build_lane_status(
+        COURSE_ID, lane="docgen", course_scope=scope, requested_at=continued.requested_at,
+        build_group_id=resumed_group, status="failed", stage="failed",
+    )
+    build_store.release_knowledge_build_lock(COURSE_ID, build_group_id=resumed_group, course_scope=scope)
+    settings = build_lifecycle.get_settings()
+    changed_settings = settings.model_copy(update={
+        "models": settings.models.model_copy(update={"primary": "different-model"}),
+    })
+    monkeypatch.setattr(build_lifecycle, "get_settings", lambda: changed_settings)
+    with pytest.raises(AITeachMeError, match="方案、资料、模型设置已变化"):
+        trigger(resume=True)
+    monkeypatch.setattr(build_lifecycle, "get_settings", lambda: settings)
+    source = session.get(RawFile, "file-ready")
+    source.markdown_content += "\n资料已修改"
+    session.add(source)
+    session.commit()
+    with pytest.raises(AITeachMeError, match="方案、资料、模型设置已变化"):
+        trigger(resume=True)
+    assert build_store.read_knowledge_build_lock(COURSE_ID, course_scope=scope) is None
+
+
 @pytest.mark.parametrize("image_mode,image_count,saved_mode,expected", [
     (None, 3, False, False), (None, 3, True, True), (True, 3, False, True),
     (True, 0, False, False), (True, None, False, True), (False, 3, True, False),
@@ -444,7 +515,7 @@ def test_docgen_background_does_not_finalize_same_plan_after_lease_takeover(
     assert plan_statuses == ["building"]
     assert docgen_writes == ["running"]
     assert graph_writes == ["accepted"]
-    assert staging_clears == ["clear"]
+    assert staging_clears == []  # The request handler already cleared staging before accepting the build.
     assert build_store.read_knowledge_build_lock(COURSE_ID, course_scope=scope).build_group_id == "retry-group"
 
 
@@ -1810,7 +1881,7 @@ def test_docgen_background_preserves_published_docs_when_downstream_graph_fails(
     assert graph_writes[-1]["status"] == "failed"
     assert graph_writes[-1]["allow_terminal_failure_correction"] is True
     assert plan_statuses == ["building", "completed"]
-    assert staging_clears == ["clear"]
+    assert staging_clears == []
     assert releases == [(COURSE_ID, "group-published")]
     assert scheduling_events == ["graph_terminal", "exam_scheduled"]
     assert initial_exam_schedules == [
@@ -1954,7 +2025,7 @@ def test_docgen_background_marks_completed_when_cancelled_publish_drain_succeeds
     assert [write["status"] for write in docgen_writes] == ["running", "completed"]
     assert graph_writes[-1]["status"] == "cancelled"
     assert plan_statuses == ["building", "completed"]
-    assert staging_clears == ["clear"]
+    assert staging_clears == []
     assert releases == [(COURSE_ID, "group-publish-cancel")]
     assert initial_exam_schedules == []
 

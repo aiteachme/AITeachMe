@@ -10004,6 +10004,16 @@
               }
             }
           },
+          "413": {
+            "description": "上传文件超出大小限制。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
             "description": "服务内部异常。",
             "content": {
@@ -16865,6 +16875,18 @@
             "description": "Effective image-understanding mode frozen for this build.",
             "default": false
           },
+          "resume_checkpoint_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resume Checkpoint Id",
+            "description": "Checkpoint lineage for this build, if storage is available."
+          },
           "accepted_file_ids": {
             "items": {
               "type": "string"
@@ -16970,6 +16992,12 @@
             ],
             "title": "Image Understanding Enabled",
             "description": "Use the independent multimodal docs lane; omitted uses the saved course preference."
+          },
+          "resume_build": {
+            "type": "boolean",
+            "title": "Resume Build",
+            "description": "Continue the interrupted build using its saved completed work.",
+            "default": false
           },
           "file_ids": {
             "anyOf": [
@@ -20119,6 +20147,12 @@
           "image_understanding_enabled": {
             "type": "boolean",
             "title": "Image Understanding Enabled",
+            "default": false
+          },
+          "resume_available": {
+            "type": "boolean",
+            "title": "Resume Available",
+            "description": "Whether this build has a saved continuation record.",
             "default": false
           },
           "status": {

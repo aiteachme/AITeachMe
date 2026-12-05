@@ -4,7 +4,7 @@
 
 职责：根据 `confirmed_plan` 生成正式知识文档。
 
-用户明确的数量合同与模式默认密度分开保存：`quantity_constraints` 和互不重叠的 `chapter_end_practice_plan.question_count` 是生成、复核、修补和发布的统一依据。明确题数不受默认覆盖计划长度限制，不能因题量较大而填空或回退默认题数。章末测试按每批最多 12 题生成并独立复核，题数同时进入输出 JSON Schema 的 `minItems`/`maxItems`，少题响应使用共享结构化校验反馈修复。当前批次的数量与全章背景合同分开传递，保持所有题组的数量、题型和用途，携带已验收题目避免跨批重复；合并后统一编号、核验总量与题型配额，只发布一个单元测试模块。按章 fan-out 必须传递真实 `total_chapters`，多章时不得把全课程文本中抽取到的单个题量套到当前章。
+用户明确的数量合同与模式默认密度分开保存：`quantity_constraints` 和互不重叠的 `chapter_end_practice_plan.question_count` 是生成、修补和发布提示的统一依据。明确题数不受默认覆盖计划长度限制，不能因题量较大而填空或回退默认题数。章末测试按每批最多 12 题生成并独立复核，题数同时进入输出 JSON Schema 的 `minItems`/`maxItems`，少题响应使用共享结构化校验反馈修复。当前批次的数量与全章背景合同分开传递，保持所有题组的数量、题型和用途，携带已验收题目避免跨批重复；合并后统一编号、核验总量与题型配额，只发布一个单元测试模块。按章 fan-out 必须传递真实 `total_chapters`，多章时不得把全课程文本中抽取到的单个题量套到当前章。整本字数目标低于各章最低篇幅合计时，保留各章的篇幅要求，并在构建计划记录冲突。
 
 进入 DocGen 表示用户已确认方案并开始正式构建。历史对话中的“先规划、暂不构建”是之前的操作阶段要求，不能变成永久禁止生成正文的内容合同；主题、章数、数量、资料和联网限制继续有效。
 
@@ -54,6 +54,8 @@ load_context
 动作：标记 `building`；执行 `run_docgen_workflow`；成功写 `completed`，失败写 `failed`。
 
 输出：DocGen final state，可选 KG 同步结果。
+
+失败或取消后保留构建状态与章节预览。构建会保存资料摘要与分配、整本骨架、各章执行简报和完整章节草稿。选择“继续尝试”时，先校验已确认方案、资料和模型配置，再复用输入匹配的完整产物。缓存缺失、损坏或某个步骤的输入已变化时，重新执行该步骤；仍然匹配的章节继续复用。增强、复核、发布和图谱同步从本次结果继续执行。重新构建会清理旧续跑记录。异常退出后的构建锁到期后，页面会显示中断并允许继续。
 
 ## 1. `load_context`
 
@@ -131,7 +133,7 @@ user_profile.prompt_addendum
 
 输入：`chapter_task_seeds`, `document_backbone`, `summary_enhanced`, `learner_profile_text`
 
-动作：LangGraph `Send` 为每章启动一个独立分支，并行生成该章专属 brief，说明怎样讲、怎样举例、怎样练习、怎样使用资料和检索证据；各分支共享整本骨架但只读取本章 seed 和本章资料，任何一章模型失败都只降级为该章 seed 级 brief，不阻断其它章节。
+动作：LangGraph `Send` 为每章启动一个独立分支，并行生成该章专属 brief，说明怎样讲、怎样举例、怎样练习、怎样使用资料和检索证据；各分支共享整本骨架但只读取本章 seed 和本章资料。失败时只重试当前章节一次；仍失败时保留用户确认的章节 seed 继续，并在该章显著提示执行计划未能细化、题量等要求需要核对。
 
 输出：各分支写入 reducer 字段 `chapter_execution_brief_items`；fan-in 后由 `assemble_chapter_tasks` 排序并冻结为 `chapter_execution_briefs`
 
@@ -151,7 +153,7 @@ user_profile.prompt_addendum
 
 输入：`chapter_task`, `guideline`, `dispatch_table`, `summary_enhanced`, `user_profile`
 
-动作：LangGraph `Send` 按章 fan-out；各章 brief 已生成至多 `docgen.max_retrieval_queries_per_chapter` 条检索词，章节节点不再重复调用 LLM 改写查询。本地资料检索与有限在线校准并行执行，不因 Planner 已预选资料切片或本地命中充足而跳过在线尝试；随后把预选切片、本地结果和在线结果统一筛选、读取、压缩后交给 Writer。Writer 只生成完整知识正文；同一章节分支随后读取全文，由轻量模型生成题目初稿，再由主模型逐题独立复算答案与解析并返回完整题组；初稿结构不合格时也由该复核调用补全一次。唯一渲染器只发布复核后的 `## 单元测试` 和 QUESTION/ANSWER 配对。各章之间仍然并行，不依赖字符匹配推断教学语义。仅当 `docgen.allow_external_search=false`、没有可用在线 retriever 或外部服务失败时不产生在线结果。
+动作：LangGraph `Send` 按章 fan-out。各章执行简报已生成至多 `docgen.max_retrieval_queries_per_chapter` 条检索词。本地资料检索与有限在线校准并行执行，预选切片、本地结果和在线结果统一筛选、读取、压缩后交给 Writer。Writer 按确认方案生成正文，篇幅或数量偏差由发布检查提示。同一章节分支随后读取全文，由轻量模型分批生成章末题目，再由主模型独立复算答案。复算服务不可用时，通过结构、数量、题型及去重检查的初稿可带提示保留。题组无法使用时保留正文并提示补充章末测试。正文无内容时停止发布并保留可用预览。完整章节草稿另存为续跑记录，预览可能截断。仅当 `docgen.allow_external_search=false`、没有可用在线 retriever 或外部服务失败时不产生在线结果。
 
 输出：`chapter_drafts`, `research_traces`, `claim_ledgers`, `claim_evidence_maps`, `evidence_ledgers`, `conflict_reports`
 
@@ -159,7 +161,7 @@ user_profile.prompt_addendum
 
 输入：`chapter_drafts`, `intent_profile`, `summary_enhanced`, `preliminary_kg`
 
-动作：增强 Writer 已请求的 Mermaid、静态图、交互 HTML 和练习资产；确定性逻辑只解析/校验资产协议与渲染格式，不用章节标题或关键词补造教学图示。全部增强稿就绪后先应用与发布相同的 Markdown 规范化，再用整本内容启动一次 KG LLM prefetch；该后台批次遵守 `knowledge_graph.prefetch_concurrency` 局部上限，与后续按章复核、跨章检查和必要格式修补并行运行，避免占满全局 LLM 槽。
+动作：增强 Writer 已请求的 Mermaid、静态图、交互 HTML 和练习资产。确定性逻辑解析、校验资产协议和渲染格式。交互页只从正文选取位置和上下文。题答块内可明确归属的块级公式先补齐引用格式，无害的文末分隔线和注释保留。全部增强稿就绪后按发布规则规范化 Markdown，再用整本内容启动一次 KG LLM prefetch。预取或快照失败会记录状态，由发布后的图谱同步补抽。该后台批次遵守 `knowledge_graph.prefetch_concurrency` 局部上限，与按章复核、跨章检查和局部修补并行运行。
 
 输出：`enhanced_chapter_drafts`, `asset_manifests`, `practice_manifests`, `kg_prefetch_status`
 
@@ -167,7 +169,7 @@ user_profile.prompt_addendum
 
 输入：`enhanced_chapter_draft`, `guideline`, `dispatch_table`, `chapters_enhanced`, `summary_enhanced`, `user_profile`
 
-动作：按章做确定性的证据、长度、Markdown 和章末测试协议校验；题答区必须是唯一且最终的 `## 单元测试`，QUESTION/ANSWER 严格交替，选择题必须有 A-D，非选择题不得有选项，答案和解析不得游离或重复。不再使用常驻的第二次 LLM 语义重审，也不以关键词、n-gram 或正则命中率判断语义覆盖并触发补写。复核只同步产出章节结构 topic refinement，不重复启动 KG 抽取。
+动作：按章记录证据、篇幅、Markdown 和章末题答结构问题。标准题答区是唯一且位于章末的 `## 单元测试`，QUESTION/ANSWER 交替，选择题使用 A-D，答案和解析保持在对应题答块内。发现题答格式或篇幅偏差时记录提示，并产出供图谱收口使用的章节主题结构。
 
 输出：`reviewed_chapter_overlay_items`, `chapter_review_report_items`, `review_action_items`, `kg_refinement_items`
 
@@ -175,7 +177,7 @@ user_profile.prompt_addendum
 
 输入：`reviewed_chapter_overlay_items`, `enhanced_chapter_drafts`, `guideline`, `dispatch_table`
 
-动作：先用规则检查章节数量、重复标题、骨架术语覆盖等跨章合同，再用一个局部 LLM 槽做一次整本结构化复核，只输出确有影响的问题和可立即执行的局部修复动作，不改写正文。跨章问题按受影响的小节拆开；观察项不能作为无法执行的 error 动作阻断发布。审核服务不可用时记录调用异常并保留规则结果，不将服务异常虚构为正文错误；已经发现的真实结构错误仍须修复。增强阶段启动的 KG prefetch 同时继续按 section 并行运行，不在此重启。
+动作：先用规则检查章节数量、重复标题和骨架术语，再用一个局部 LLM 槽做整本结构化复核，聚焦实际的概念、公式、例题和跨章矛盾。模型输出能定位到现有小节的纠错动作。数量和排版由程序记录。复核服务不可用时保留规则结果并记录提示。增强阶段启动的 KG prefetch 同时继续按 section 并行运行。
 
 输出：`reviewed_chapter_drafts`, `document_consistency_report`, `review_decision`, `review_actions`
 
@@ -183,7 +185,7 @@ user_profile.prompt_addendum
 
 输入：`reviewed_chapter_drafts`, `review_actions`, `document_consistency_report`
 
-动作：执行确定性的 Markdown 展示修复，对缺少/损坏的章末测试、正文显著低于字数合同，以及结构化复核明确标记的 `error` 执行局部修复，紧凑模式也不跳过正确性错误。有明确目标章的错误无论动作标签如何都进入实际修复，不能仅记录后留到发布节点失败。正文纠错支持原位 `replace_text` 和现有小节 `replace_section`，避免旧错解和新答案并存。测试修补依据显式目标标题或规则动作 ID 路由；有效大题组按题号替换，其余情况替换完整测试模块。修复器直接输出完成纠错的内容，程序只负责定位、结构、数量与渲染检查，不再调用模型复审或引入新的语义否决。无效输出或临时调用失败按具体反馈在同一目标内最多尝试三次，不丢弃其它目标已完成的修改。其它语义内容不因关键词覆盖率触发补写。低 evidence binding 只保留证据分数和 warning。正文实际变化的 section 由最终 KG 同步按内容哈希补抽。
+动作：程序直接修复可确定的 Markdown 排版问题。结构化复核标记的内容错误进入局部修补，紧凑模式同样处理。正文支持原位 `replace_text` 和现有小节 `replace_section`。测试修补依据目标标题路由，大题组纠错按题号替换，其余情况可替换测试模块。修复器直接输出纠错后的内容，程序核对目标范围、题答结构和数量。修补失败时在同一目标内最多尝试三次，已应用的其它修补继续保留。低 evidence binding 保留证据分数和提示。正文实际变化的小节由最终图谱同步按内容哈希补抽。
 
 输出：`reviewed_chapter_drafts`, `repair_trace`, `unresolved_warnings`, `kg_refinement_items`, `kg_prefetch_status`
 
@@ -191,7 +193,7 @@ user_profile.prompt_addendum
 
 输入：`reviewed_chapter_drafts`, `cover_markdown`
 
-动作：按章节顺序合并整本文档。
+动作：按章节顺序合并整本文档，并提示需要核对的篇幅、数量、题答格式和未定位的复核意见。缺章、空正文或已定位到小节且修补失败的内容错误会暂停发布，并保留章节预览。
 
 输出：`merged_markdown`, `enriched_markdown`, `chapter_metadatas`, `merge_review_report`
 

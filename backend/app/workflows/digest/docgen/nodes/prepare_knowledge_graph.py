@@ -248,21 +248,36 @@ def build_prepare_knowledge_graph_node(*, context: WorkflowContext):
         )
 
         final_chapters = _as_dict_list(state.get("chapter_metadatas"))
-        records, metrics = snapshot_docgen_kg_prefetch(
-            course_id=course_id,
-            build_session_id=build_session_id,
-        )
+        try:
+            records, metrics = snapshot_docgen_kg_prefetch(
+                course_id=course_id,
+                build_session_id=build_session_id,
+            )
+        except Exception as exc:
+            node_logger.warning("docgen_kg_prefetch_snapshot_failed", error_type=type(exc).__name__, error=str(exc))
+            records, metrics = [], {
+                "prefetch_status": "snapshot_failed",
+                "prefetch_section_count": 0,
+                "prefetch_failed_section_count": 0,
+                "prefetch_ready": 0,
+            }
         if metrics.get("prefetch_status") == "missing":
             # Enhanced chapters normally start the whole-document sidecar.
             # Only a cold cache needs a final-Markdown fallback here.
             chapters = _chapters_for_prefetch(state)
-            restarted = start_docgen_kg_prefetch(
-                course_id=course_id,
-                build_session_id=build_session_id,
-                chapters=chapters,
-                document_backbone=dict(state.get("document_backbone") or {}),
-                docgen_manifest={**_kg_manifest(state), "kg_prefetch_phase": "final_locked_markdown" if final_chapters else "prepare_fallback"},
-            )
+            try:
+                restarted = start_docgen_kg_prefetch(
+                    course_id=course_id,
+                    build_session_id=build_session_id,
+                    chapters=chapters,
+                    document_backbone=dict(state.get("document_backbone") or {}),
+                    docgen_manifest={**_kg_manifest(state), "kg_prefetch_phase": "final_locked_markdown" if final_chapters else "prepare_fallback"},
+                )
+                unavailable_status = "not_started"
+            except Exception as exc:
+                node_logger.warning("docgen_kg_prefetch_restart_failed", error_type=type(exc).__name__, error=str(exc))
+                restarted = False
+                unavailable_status = "start_failed"
             if restarted:
                 records, metrics = snapshot_docgen_kg_prefetch(
                     course_id=course_id,
@@ -271,7 +286,7 @@ def build_prepare_knowledge_graph_node(*, context: WorkflowContext):
             else:
                 records = []
                 metrics = {
-                    "prefetch_status": "not_started",
+                    "prefetch_status": unavailable_status,
                     "prefetch_section_count": 0,
                     "prefetch_failed_section_count": 0,
                     "prefetch_ready": 0,
@@ -323,7 +338,9 @@ def build_prepare_knowledge_graph_node(*, context: WorkflowContext):
                 digest_mode=state.get("digest_mode") or None,
                 metrics=dict(metrics),
                 current_stage_description=(
-                    "知识图谱候选已准备，文档收口和最终固化将继续进行。"
+                    "知识图谱预抽取暂不可用，文档继续发布，图谱将在后续同步中补齐。"
+                    if prefetch_status in {"start_failed", "snapshot_failed"}
+                    else "知识图谱候选已准备，文档收口和最终固化将继续进行。"
                     if draft.get("fast_visible_ready")
                     else "知识图谱候选已准备但仍需最终同步补齐，文档收口将继续进行。"
                 ),
@@ -336,10 +353,14 @@ def build_prepare_knowledge_graph_node(*, context: WorkflowContext):
                 event={
                     "stage": "knowledge_graph_prefetch_prepared",
                     "summary": (
-                        f"知识图谱预抽取准备完成，状态 {prefetch_status}，"
-                        f"候选 section {int(metrics.get('prefetch_section_count', 0) or 0)} 个，"
-                        f"草稿节点 {int(draft.get('node_count', 0) or 0)} 个，"
-                        f"质量状态 {metrics['docgen_kg_quality_status'] or 'unknown'}。"
+                        "知识图谱预抽取暂不可用，文档继续发布，图谱将在后续同步中补齐。"
+                        if prefetch_status in {"start_failed", "snapshot_failed"}
+                        else (
+                            f"知识图谱预抽取准备完成，状态 {prefetch_status}，"
+                            f"候选 section {int(metrics.get('prefetch_section_count', 0) or 0)} 个，"
+                            f"草稿节点 {int(draft.get('node_count', 0) or 0)} 个，"
+                            f"质量状态 {metrics['docgen_kg_quality_status'] or 'unknown'}。"
+                        )
                     ),
                     "created_at": utcnow(),
                 },
@@ -420,7 +441,28 @@ def build_prepare_knowledge_graph_node(*, context: WorkflowContext):
                 early_persist_metrics=early_persist_metrics,
             )
 
-    return prepare_knowledge_graph_node
+    async def prepare_without_blocking_document(state: DocGenState) -> dict[str, object]:
+        try:
+            result = await prepare_knowledge_graph_node(state)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            context.get_logger().warning(
+                "knowledge_graph_prepare_deferred", error_type=type(exc).__name__, error=str(exc),
+            )
+            result = {"error": "knowledge_graph_prepare_failed"}
+        if result.get("error") and not result.get("cancel_after_rollback"):
+            metrics = dict(result.get("kg_prefetch_metrics") or {})
+            metrics["prefetch_status"] = "failed"
+            metrics["prefetch_ready"] = 0
+            result.update({
+                "kg_prefetch_status": "failed", "kg_prefetch_metrics": metrics,
+                "kg_prefetch_ready": False, "docgen_kg_draft": {},
+            })
+            result.pop("error", None)
+        return result
+
+    return prepare_without_blocking_document
 
 
 __all__ = ["build_prepare_knowledge_graph_node"]

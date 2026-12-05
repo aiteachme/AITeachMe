@@ -12,6 +12,8 @@ import type { CourseVectorStatusResponse } from './courseVectorStatusResponse.ts
 export interface DocGenBuildData {
   /** Effective image-understanding mode frozen for this build. */
   image_understanding_enabled?: boolean;
+  /** Checkpoint lineage for this build, if storage is available. */
+  resume_checkpoint_id?: string | null;
   /** Accepted ready raw file IDs. */
   accepted_file_ids?: string[];
   /** Effective user prompt for the docs build after planner overrides are applied. */

@@ -148,32 +148,48 @@ def build_enhance_chapters_node(*, context: WorkflowContext):
         practice_manifests = [item[2] for item in results]
         enhanced_payloads = [item.model_dump(mode="json") for item in enhanced_items]
         prefetch_chapters: list[dict] = []
-        for chapter in enhanced_payloads:
-            normalized = {**chapter, "digest_mode": str(state.get("digest_mode") or "")}
-            normalized["markdown"] = build_merged_markdown(
-                [normalized],
-                document_context=dict(state.get("document_context") or {}),
+        kg_prefetch_started = False
+        try:
+            for chapter in enhanced_payloads:
+                normalized = {**chapter, "digest_mode": str(state.get("digest_mode") or "")}
+                normalized["markdown"] = build_merged_markdown(
+                    [normalized],
+                    document_context=dict(state.get("document_context") or {}),
+                )
+                prefetch_chapters.append(normalized)
+            kg_prefetch_started = start_docgen_kg_prefetch(
+                course_id=state["course_id"],
+                build_session_id=state.get("build_session_id", ""),
+                chapters=prefetch_chapters,
+                document_backbone=dict(state.get("document_backbone") or {}),
+                docgen_manifest={
+                    "intent_profile": dict(state.get("intent_profile") or state.get("intent_core") or {}),
+                    "intent_enhanced": dict(state.get("intent_enhanced") or {}),
+                    "summary_enhanced": dict(state.get("summary_enhanced") or {}),
+                    "user_profile": dict(state.get("user_profile") or {}),
+                    "chapters_enhanced": list(state.get("chapters_enhanced") or []),
+                    "document_backbone_snapshot": dict(state.get("document_backbone") or {}),
+                    "guideline": dict(state.get("guideline") or {}),
+                    "dispatch_table": dict(state.get("dispatch_table") or {}),
+                    "preliminary_kg": dict(state.get("preliminary_kg") or {}),
+                    "digest_mode": str(state.get("digest_mode") or ""),
+                    "kg_prefetch_phase": "enhanced_chapters",
+                },
             )
-            prefetch_chapters.append(normalized)
-        kg_prefetch_started = start_docgen_kg_prefetch(
-            course_id=state["course_id"],
-            build_session_id=state.get("build_session_id", ""),
-            chapters=prefetch_chapters,
-            document_backbone=dict(state.get("document_backbone") or {}),
-            docgen_manifest={
-                "intent_profile": dict(state.get("intent_profile") or state.get("intent_core") or {}),
-                "intent_enhanced": dict(state.get("intent_enhanced") or {}),
-                "summary_enhanced": dict(state.get("summary_enhanced") or {}),
-                "user_profile": dict(state.get("user_profile") or {}),
-                "chapters_enhanced": list(state.get("chapters_enhanced") or []),
-                "document_backbone_snapshot": dict(state.get("document_backbone") or {}),
-                "guideline": dict(state.get("guideline") or {}),
-                "dispatch_table": dict(state.get("dispatch_table") or {}),
-                "preliminary_kg": dict(state.get("preliminary_kg") or {}),
-                "digest_mode": str(state.get("digest_mode") or ""),
-                "kg_prefetch_phase": "enhanced_chapters",
-            },
-        )
+        except Exception as exc:
+            context.get_logger().warning(
+                "docgen_kg_prefetch_start_failed", error_type=type(exc).__name__, error=str(exc),
+            )
+            append_knowledge_build_recent_event(
+                state["course_id"],
+                requested_at=state["requested_at"],
+                build_group_id=state.get("build_group_id") or None,
+                event={
+                    "stage": "kg_prefetch_deferred",
+                    "summary": "知识图谱预抽取启动失败，正文继续生成，后续会再次尝试。",
+                    "created_at": utcnow(),
+                },
+            )
         kg_prefetch_status = (
             "running_from_enhanced_chapters"
             if kg_prefetch_started

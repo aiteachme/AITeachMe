@@ -19,7 +19,7 @@
 
 ## 2. 导出文件格式
 
-`.atmx` 是一个 ZIP 压缩包，内部使用 JSON 序列化数据库数据，并可携带少量课程级资产。当前导出器不打包原始上传文件，也不打包解析后的 raw markdown 文件；解析正文和检索 chunk 通过数据库记录进入导出包。
+`.atmx` 是一个 ZIP 压缩包，内部使用 JSON 序列化数据库数据，并携带可迁移的课程资产。当前导出器不打包原始上传文件或独立的 raw markdown 文件；解析正文和检索 chunk 通过数据库记录进入导出包，资料图片随解析缓存导出。
 
 ```text
 course_export.atmx
@@ -37,15 +37,14 @@ course_export.atmx
 │   ├── question_type_registry.json
 │   ├── question_template.json
 │   ├── exam_paper.json
-│   ├── mastery_drill_session.json
 │   ├── exam_paper_item.json
-│   ├── mastery_drill_attempt.json
 │   ├── user_knowledge_state.json
 │   ├── chat_session.json
 │   └── chat_message.json
 ├── knowledge/
 │   └── cover.<ext>              # 可选，当前 DocGen 封面稳定资产
-└── files/                       # 当前导出器不写入；导入器保留兼容读取能力
+├── share_assets/                # 课程知识文档引用的资产
+└── files/assets/                # 资料解析资产，按资料存储段分目录
 ```
 
 `manifest.json` 读取端必须允许未知字段。新增字段应优先放在 `package`、`tables` 或 `extensions` 下，避免未来扩展时破坏旧包导入。
@@ -68,15 +67,14 @@ course_export.atmx
 - `question_type_registry`
 - `question_template`
 - `exam_paper`
-- `mastery_drill_session`
 - `exam_paper_item`
-- `mastery_drill_attempt`
+- `question_knowledge_unit_link`
 - `user_knowledge_state`
 - `chat_session`
 - `chat_message`
 
 知识图谱当前由 `knowledge_unit + knowledge_edge` 表达，并通过 `knowledge_graph_sync_run + knowledge_graph_source_ref` 保留同步批次和章节/源文件溯源。旧设计中的 `knowledge_node` 不再作为导出表名。
-Planner 已确认构建方案随 `chat_session.meta_json.confirmed_plan` 导出；导入器仍兼容读取旧包中的 `db/confirmed_build_plan.json`。
+Planner 已确认构建方案随 `chat_session.meta_json.confirmed_plan` 导出；关闭对话记录时只保留已确认方案所需的规划信息，不导出消息、对话摘要和未确认草稿。同时关闭学习画像时，还会移除方案中的前置诊断答案和备注，并清空课程画像。方案、资料和知识文档仍可能包含学习目标或其他个人输入，分享前应自行检查。导入器仍兼容读取旧包中的 `db/confirmed_build_plan.json`。资料解析元数据在打包和导入时会移除解析服务令牌。
 
 ---
 
@@ -94,6 +92,7 @@ Planner 已确认构建方案随 `chat_session.meta_json.confirmed_plan` 导出�
 以下数据属于运行时、可重建派生数据或不随课程包迁移的数据：
 
 - `chunk_embeddings`
+- `mastery_drill_session`、`mastery_drill_attempt` 和 `mastery_drill` 模式的试卷
 - `user`
 - 原始上传二进制文件
 - raw markdown 存储文件
@@ -111,15 +110,16 @@ Planner 已确认构建方案随 `chat_session.meta_json.confirmed_plan` 导出�
 
 ## 5. 文件资产
 
-当前导出器只打包必要且稳定的课程展示资产：
+当前导出器打包课程展示资产：
 
 - DocGen 发布封面：`knowledge/cover.<ext>`
+- 知识文档引用的资产：`share_assets/`。导入时仅恢复满足大小和文件签名检查的 PNG、JPEG、GIF、WebP 图片；HTML、SVG 等其他资产会跳过并返回导入提示，因此图示或交互内容可能无法迁移。
+- 资料解析资产：`files/assets/<资料存储段>/`。导入时按目标用户和资料 ID 恢复，并采用相同的图片格式、签名和大小校验。
 
 当前导出器不会打包：
 
 - 原始上传文件：`files/raw_files/...`
 - raw markdown 存储文件：`files/raw_markdowns/...`
-- raw file assets：`files/assets/...`
 - 合并后的知识文档 markdown：`merged_knowledge_base.md`
 - 构建中间态和历史版本：`_build/`、`versions/`、`temp/`、`debug/`
 
@@ -129,7 +129,7 @@ Planner 已确认构建方案随 `chat_session.meta_json.confirmed_plan` 导出�
 - 原始资料可能包含隐私、版权或过大的二进制文件。
 - 解析正文已经落在 `raw_file.markdown_content`、`retrieval_chunk` 和知识文档相关表中。
 
-导入器仍保留对 `files/raw_files`、`files/raw_markdowns`、`files/assets` 的兼容读取能力，便于未来重新支持富资产包或读取旧包。导入时会清理路径型字段和向量字段，在目标环境下重建新的 storage key。
+导入器兼容读取旧包中的 `files/raw_files`、`files/raw_markdowns` 和旧式 `subject` 资料路径。复用资料库已有文件时不会覆盖其资产；如果已有资料缺少包内图片，会提示用户检查资料库或重新上传。导入时会清理路径型字段和向量字段，在目标环境下重建新的 storage key。
 
 ---
 
@@ -150,9 +150,8 @@ course
 -> question_type_registry
 -> question_template
 -> exam_paper
--> mastery_drill_session
 -> exam_paper_item
--> mastery_drill_attempt
+-> question_knowledge_unit_link
 -> user_knowledge_state
 -> chat_session
 -> chat_message
@@ -165,6 +164,7 @@ course
 - Planner 已确认计划内联在 `chat_session.meta_json.confirmed_plan`，导入时会重新生成 `confirmed_plan_id`。
 - `retrieval_chunk.document_id`、`knowledge_edge.source_node_id / target_node_id`、试题和画像中的 `knowledge_unit_id` 必须按新 ID 重映射。
 - `knowledge_graph_source_ref.sync_run_id / knowledge_document_id / entity_id / source_file_ids_json` 必须按导入后的同步记录、知识文档、节点/关系和源文件 ID 重映射。
+- 知识点和关系的 `evidence_refs_json` 中的资料、切片 ID 同样需要重映射；缺少来源时跳过引用并提示。
 - `chat_session.meta_json.confirmed_plan.selected_file_ids_json` 需要按 `raw_file` 新 ID 重映射。
 - 所有 `user_id` 字段映射为导入端当前用户。
 
@@ -196,7 +196,7 @@ POST /api/v1/demo-courses/{identifier}/import
 常见用法：
 
 - 教师分发预构建课程包：通常关闭 `include_chat_history` 和 `include_profile`。
-- 设备迁移/完整备份：按需打开解析缓存、对话、考试与画像。
+- 设备迁移：按需打开解析缓存、对话、考试与画像；原始上传文件仍需单独备份。
 - 只分享构建结果：保持 `include_raw_files=false` 且可关闭 `include_raw_markdowns`。
 
 ---
@@ -210,11 +210,13 @@ POST /api/v1/demo-courses/{identifier}/import
 - 只接受 `.atmx` 和兼容 `.zip` 后缀。
 - 上传复制过程分块写入临时文件，超过 `MAX_IMPORT_PACKAGE_SIZE_MB` 直接拒绝。
 - 解压前校验 archive member 数量和总解压体积。
+- 导出包也受同样的文件数量和总大小限制；单张资料或课程图片不能超过 16 MiB。
 - 拒绝绝对路径、`../` 和其他会逃出目标目录的 archive path。
 - `manifest.json` 缺失、格式不合法、版本不支持时返回业务错误。
 - 每个 `db/<table>.json` 必须是 `{ "records": [...] }` 形态。
 - 导入必须实际生成且只生成一个 `course`，否则回滚并返回无效课程包错误。
 - 导入后 retrieval chunk embedding 会按目标环境 best-effort 重建；向量索引不作为包内强一致资产。
+- 旧版 `subject` 包未包含检索切片时，会依据已恢复正文重新切片并调度索引；历史对话中原有的切片引用可能无法完整恢复。
 
 当前错误语义：
 

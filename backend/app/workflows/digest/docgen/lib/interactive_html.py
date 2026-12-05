@@ -38,6 +38,7 @@ from app.workflows.digest.docgen.lib.interactive_widgets import (
 )
 from app.workflows.digest.docgen.lib.model_policy import DocGenModelStep, docgen_completion_kwargs_with_metadata
 from app.workflows.digest.docgen.lib.models import ChapterDraft, ClaimLedger, DocumentBackbone
+from app.workflows.digest.docgen.lib.unit_tests import split_final_unit_test_section
 from app.workflows.digest.docgen.prompts.interactive_html import (
     build_interactive_html_messages,
     build_interactive_widget_outline_messages,
@@ -126,6 +127,10 @@ def _section_end_for_heading(
 
 def _iter_interactive_section_candidates(markdown: str, *, fallback_title: str) -> list[_InteractiveSectionCandidate]:
     text = str(markdown or "")
+    body, unit_test = split_final_unit_test_section(text)
+    if unit_test:
+        # Use the original lines so insertion offsets remain correct for CRLF input.
+        text = "".join(text.splitlines(keepends=True)[:len(body.splitlines())]).rstrip()
     headings = list(_ANY_HEADING_RE.finditer(text))
     candidates: list[_InteractiveSectionCandidate] = []
     heading_counts: dict[str, int] = {}

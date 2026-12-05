@@ -221,7 +221,7 @@ async def test_short_question_set_uses_shared_schema_feedback_to_recover_full_co
 
 
 @pytest.mark.anyio
-async def test_exhausted_brief_failure_stops_assembly_and_body_generation(monkeypatch) -> None:
+async def test_exhausted_brief_failure_keeps_seed_and_marks_unverified_requirements(monkeypatch) -> None:
     progress: list[str] = []
 
     async def fail_brief(**kwargs):
@@ -230,30 +230,59 @@ async def test_exhausted_brief_failure_stops_assembly_and_body_generation(monkey
     async def publish(*args, **kwargs):
         progress.append(kwargs["stage"])
 
-    def forbid_assembly(**kwargs):
-        raise AssertionError("failed planning must not assemble default tasks")
-
     monkeypatch.setattr(build_chapter_execution_briefs, "build_chapter_execution_brief", fail_brief)
     monkeypatch.setattr(build_chapter_execution_briefs, "publish_docgen_progress", publish)
-    monkeypatch.setattr(assemble_chapter_tasks, "assemble_chapter_generation_plan", forbid_assembly)
+    monkeypatch.setattr(build_chapter_execution_briefs, "append_knowledge_build_recent_event", lambda *args, **kwargs: None)
     context = WorkflowContext(workflow_name="digest.docgen", course_id="quantity-failure")
-    state = {"chapter_task_seed": ChapterGenerationTaskSeed(chapter_index=3).model_dump(mode="json")}
+    state = {"course_id": "quantity-failure", "requested_at": datetime(2026, 10, 17, tzinfo=timezone.utc),
+             "chapter_task_seed": ChapterGenerationTaskSeed(chapter_index=3).model_dump(mode="json")}
     result = await build_chapter_execution_briefs.build_chapter_execution_briefs_node(context=context)(state)
-    assert result["chapter_execution_brief_errors"][0]["chapter_index"] == 3
-    assert "请重试构建" in result["chapter_execution_brief_errors"][0]["reason"]
+    assert result["chapter_execution_brief_items"][0]["chapter_index"] == 3
+    assert result["chapter_execution_brief_items"][0]["fallback_used"] is True
+    assert "题量" in result["chapter_execution_brief_items"][0]["plan_mismatch_warnings"][0]
     assert "sensitive-invalid-output" not in json.dumps(result)
-    assert "chapter_execution_brief_items" not in result
-    assert progress == ["chapter_execution_brief_started"]
-    failed_state = {**state, **result}
-    error = await assemble_chapter_tasks.build_assemble_chapter_tasks_node(context=context)(failed_state)
-    assert "第 3 章" in error["error"]
-    failed_state.update(error)
-    assert await assemble_chapter_tasks.build_assemble_chapter_tasks_node(context=context)(failed_state) == {}
-    assert build_generation_sends(failed_state) == "fail"
+    assert progress == ["chapter_execution_brief_started", "chapter_execution_brief_retrying", "chapter_execution_brief_ready"]
+    assert result["llm_calls_total"] == 2
 
 
 @pytest.mark.anyio
-async def test_parallel_brief_errors_aggregate_alongside_success_without_generating_bodies(monkeypatch) -> None:
+async def test_chapter_brief_retries_only_failed_chapter_with_same_contract(monkeypatch) -> None:
+    attempts = []
+    progress = []
+
+    async def build_brief(**kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            raise chapter_execution_brief.ChapterExecutionBriefError("temporary failure")
+        return ChapterExecutionBrief(
+            chapter_index=3,
+            quantity_constraints={"chapter_end_question_count": 9},
+            chapter_end_practice_plan=[{"target": "综合练习", "question_count": 9}],
+        )
+
+    async def publish(*args, **kwargs):
+        progress.append(kwargs["stage"])
+
+    monkeypatch.setattr(build_chapter_execution_briefs, "build_chapter_execution_brief", build_brief)
+    monkeypatch.setattr(build_chapter_execution_briefs, "publish_docgen_progress", publish)
+    monkeypatch.setattr(build_chapter_execution_briefs, "append_knowledge_build_recent_event", lambda *args, **kwargs: None)
+    context = WorkflowContext(workflow_name="digest.docgen", course_id="brief-retry")
+    seed = ChapterGenerationTaskSeed(chapter_index=3, style_rules=["章末 9 道题"])
+    result = await build_chapter_execution_briefs.build_chapter_execution_briefs_node(context=context)({
+        "course_id": "brief-retry", "requested_at": datetime(2026, 10, 17, tzinfo=timezone.utc),
+        "chapter_task_seed": seed.model_dump(mode="json"),
+    })
+
+    assert len(attempts) == 2
+    assert attempts[0]["chapter"] == attempts[1]["chapter"]
+    assert [item["extra_metadata"]["chapter_brief_attempt"] for item in attempts] == [1, 2]
+    assert result["chapter_execution_brief_items"][0]["quantity_constraints"]["chapter_end_question_count"] == 9
+    assert result["llm_calls_total"] == 2
+    assert progress == ["chapter_execution_brief_started", "chapter_execution_brief_retrying", "chapter_execution_brief_ready"]
+
+
+@pytest.mark.anyio
+async def test_parallel_brief_failures_keep_other_chapters_and_mark_fallbacks(monkeypatch) -> None:
     async def build_brief(**kwargs):
         index = kwargs["chapter"]["chapter_index"]
         if index in (1, 3):
@@ -262,9 +291,6 @@ async def test_parallel_brief_errors_aggregate_alongside_success_without_generat
 
     async def publish(*args, **kwargs):
         return None
-
-    async def forbidden_writer(state):
-        raise AssertionError("no chapter body may be generated after brief allocation failures")
 
     monkeypatch.setattr(build_chapter_execution_briefs, "build_chapter_execution_brief", build_brief)
     monkeypatch.setattr(build_chapter_execution_briefs, "publish_docgen_progress", publish)
@@ -279,14 +305,10 @@ async def test_parallel_brief_errors_aggregate_alongside_success_without_generat
         }) for index in (1, 2, 3)
     ])
     workflow.add_node("brief", build_chapter_execution_briefs.build_chapter_execution_briefs_node(context=context))
-    workflow.add_node("assemble", assemble_chapter_tasks.build_assemble_chapter_tasks_node(context=context))
-    workflow.add_node("generate_chapters", forbidden_writer)
-    workflow.add_edge("brief", "assemble")
-    workflow.add_conditional_edges("assemble", build_generation_sends, {"fail": END})
+    workflow.add_edge("brief", END)
     workflow.set_entry_point("start")
     result = await workflow.compile().ainvoke({})
-    assert [item["chapter_index"] for item in result["chapter_execution_brief_errors"]] == [1, 3]
-    assert [item["chapter_index"] for item in result["chapter_execution_brief_items"]] == [2]
-    assert "第 1 章" in result["error"] and "第 3 章" in result["error"]
-    assert "sensitive" not in result["error"]
-    assert not result.get("chapter_tasks")
+    briefs = {item["chapter_index"]: item for item in result["chapter_execution_brief_items"]}
+    assert set(briefs) == {1, 2, 3}
+    assert briefs[1]["fallback_used"] and not briefs[2]["fallback_used"] and briefs[3]["fallback_used"]
+    assert not result.get("chapter_execution_brief_errors")

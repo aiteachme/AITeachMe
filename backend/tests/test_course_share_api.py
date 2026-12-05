@@ -313,6 +313,25 @@ def course_share_client(
             session.close()
 
 
+def test_course_share_import_reports_success_when_index_scheduling_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    course_share_client: tuple[TestClient, Session, _MemoryShareStore],
+) -> None:
+    client, _session, _store = course_share_client
+    monkeypatch.setattr(course_shares_api, "import_course_share", lambda *args, **kwargs: ImportResultData(
+        course_id="course_imported1234", course_name="分享课程", imported_counts={"retrieval_chunk": 1},
+    ))
+
+    def fail_to_schedule(*args: Any, **kwargs: Any) -> bool:
+        raise RuntimeError("synthetic scheduling failure")
+
+    monkeypatch.setattr(course_shares_api, "spawn_imported_embedding_rebuild_background", fail_to_schedule)
+    response = client.post("/api/v1/course-shares/test-token/import", json={})
+    assert response.status_code == 200
+    assert response.json()["data"]["course_id"] == "course_imported1234"
+    assert "检索索引启动失败" in response.json()["data"]["warnings"][0]
+
+
 def test_course_share_create_preview_and_revoke(
     monkeypatch: pytest.MonkeyPatch,
     course_share_client: tuple[TestClient, Session, _MemoryShareStore],

@@ -91,7 +91,9 @@ const errorPanelActions = [];
 function collectErrorPanelActions(node) {
   if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(pageSource) === "DocLoadErrorState") {
     const action = node.attributes.properties.find(property => property.name?.getText(pageSource) === "secondaryAction");
-    if (action) errorPanelActions.push(action.initializer.expression);
+    if (action?.initializer.expression.getText(pageSource).includes("documentLoadError")) {
+      errorPanelActions.push(action.initializer.expression);
+    }
   }
   ts.forEachChild(node, collectErrorPanelActions);
 }
@@ -114,7 +116,8 @@ test("both document error panels offer a working rebuild action for structural c
         isBuildFailure: false,
         documentLoadError: httpError(503, "PUBLISHED_DOCUMENT_STRUCTURE_INVALID"),
         getApiErrorCode, failedBuildConfirmedPlanId: confirmedPlanId,
-        handleFailedBuildRetry, isRetryKnowledgeBuildPending: false,
+        handleFailedBuildRetry, handleFailedBuildContinue() {}, canContinueFailedBuild: false,
+        isContinueBuildPending: false, isRebuildPending: false,
       });
       assert.ok(action, "A completed build with corrupt publication must allow rebuilding");
       assert.equal(action.label, confirmedPlanId ? "重新构建" : "返回方案重新构建");
@@ -130,8 +133,8 @@ test("temporary reads do not offer a rebuild unless the build itself has failed"
     for (const documentLoadError of [httpError(502), httpError(503), { code: "ERR_NETWORK" }]) {
       const scope = {
         isBuildFailure: false, documentLoadError, getApiErrorCode,
-        failedBuildConfirmedPlanId: "plan-1", handleFailedBuildRetry() {},
-        isRetryKnowledgeBuildPending: true,
+        failedBuildConfirmedPlanId: "plan-1", handleFailedBuildRetry() {}, handleFailedBuildContinue() {}, canContinueFailedBuild: false,
+        isContinueBuildPending: false, isRebuildPending: true,
       };
       assert.equal(evaluate(actionExpression, scope), undefined);
       const failedAction = evaluate(actionExpression, { ...scope, isBuildFailure: true });
@@ -139,6 +142,37 @@ test("temporary reads do not offer a rebuild unless the build itself has failed"
       assert.equal(failedAction.isPending, true);
     }
   }
+});
+
+test("a resumable failed build offers a continuation separate from rebuilding", () => {
+  for (const actionExpression of errorPanelActions) {
+    let continued = 0;
+    const action = evaluate(actionExpression, {
+      isBuildFailure: true, documentLoadError: httpError(502), getApiErrorCode,
+      failedBuildConfirmedPlanId: "plan-1", canContinueFailedBuild: true,
+      handleFailedBuildRetry() { throw new Error("must not rebuild"); },
+      handleFailedBuildContinue() { continued++; }, isContinueBuildPending: false, isRebuildPending: false,
+    });
+    assert.equal(action.label, "继续尝试");
+    action.onClick();
+    assert.equal(continued, 1);
+  }
+});
+
+test("continue and rebuild send distinct build requests", async () => {
+  const mutation = find(node => ts.isVariableDeclaration(node) &&
+    node.name.getText(pageSource) === "retryKnowledgeBuildMutation", pageSource).initializer.arguments[0];
+  const mutationFn = mutation.properties.find(property => property.name?.getText(pageSource) === "mutationFn").initializer;
+  const requests = [];
+  const execute = evaluate(mutationFn, {
+    courseId: "course-test", failedBuildConfirmedPlanId: "plan-1", LONG_RUNNING_API_TIMEOUT_MS: 1000,
+    apiClient: async request => { requests.push(request); return { data: {} }; },
+  });
+  await execute(true);
+  await execute(false);
+  assert.equal(requests[0].data.resume_build, true);
+  assert.equal(requests[1].data.resume_build, false);
+  assert.equal(requests[0].data.confirmed_plan_id, "plan-1");
 });
 
 test("publication switches retry the manifest but never retry a chunk under its stale ID", () => {

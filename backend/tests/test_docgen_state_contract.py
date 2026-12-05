@@ -1716,9 +1716,11 @@ async def test_generate_cover_node_forwards_build_generation(monkeypatch: pytest
 
 
 @pytest.mark.anyio
-async def test_enhance_node_starts_whole_document_kg_prefetch(monkeypatch) -> None:
+@pytest.mark.parametrize("start_fails", [False, True])
+async def test_enhance_node_starts_whole_document_kg_prefetch(monkeypatch, start_fails: bool) -> None:
     captured_progress_payload: dict[str, object] = {}
     captured_prefetch_kwargs: dict[str, object] = {}
+    events: list[dict] = []
 
     async def fake_enhance_chapter_draft(draft, **kwargs):
         enhanced = EnhancedChapterDraft(
@@ -1733,7 +1735,7 @@ async def test_enhance_node_starts_whole_document_kg_prefetch(monkeypatch) -> No
     monkeypatch.setattr(enhance_chapters, "update_knowledge_build_status", lambda *args, **kwargs: None)
     monkeypatch.setattr(enhance_chapters, "upsert_knowledge_build_chapter_preview", lambda *args, **kwargs: None)
     monkeypatch.setattr(enhance_chapters, "upsert_knowledge_build_chapter_progress", lambda *args, **kwargs: None)
-    monkeypatch.setattr(enhance_chapters, "append_knowledge_build_recent_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(enhance_chapters, "append_knowledge_build_recent_event", lambda *args, **kwargs: events.append(kwargs["event"]))
     monkeypatch.setattr(
         enhance_chapters,
         "build_merged_markdown",
@@ -1742,6 +1744,8 @@ async def test_enhance_node_starts_whole_document_kg_prefetch(monkeypatch) -> No
 
     def fake_start_docgen_kg_prefetch(**kwargs):
         captured_prefetch_kwargs.update(kwargs)
+        if start_fails:
+            raise RuntimeError("prefetch setup unavailable")
         return True
 
     monkeypatch.setattr(
@@ -1779,13 +1783,65 @@ async def test_enhance_node_starts_whole_document_kg_prefetch(monkeypatch) -> No
         }
     )
 
-    assert result["kg_prefetch_status"] == "running_from_enhanced_chapters"
     assert result["enhanced_chapter_drafts"][0]["markdown"].endswith("变量位置已经补齐。")
-    assert captured_progress_payload["kg_prefetch_started"] is True
     assert captured_progress_payload["kg_prefetch_incremental_started"] is False
     assert captured_prefetch_kwargs["chapters"][0]["markdown"].startswith("NORMALIZED::")
     assert result["enhanced_chapter_drafts"][0]["markdown"].startswith("# 变量与内存")
     assert captured_prefetch_kwargs["docgen_manifest"]["kg_prefetch_phase"] == "enhanced_chapters"
+    if start_fails:
+        assert result["kg_prefetch_status"] == "not_started_from_enhanced_chapters"
+        assert captured_progress_payload["kg_prefetch_started"] is False
+        assert any(item["stage"] == "kg_prefetch_deferred" for item in events)
+    else:
+        assert result["kg_prefetch_status"] == "running_from_enhanced_chapters"
+        assert captured_progress_payload["kg_prefetch_started"] is True
+
+
+@pytest.mark.anyio
+async def test_enhance_node_prefetches_when_only_unit_test_format_needs_review(monkeypatch) -> None:
+    prefetch_args = {}
+    markdown = (
+        "# 方程\n\n## 移项\n\n等式两端同时减去相同的数。\n\n## 单元测试\n\n"
+        "> [!QUESTION] **Q01｜短答题｜基础｜考点：方程**\n>\n> **题目**\n>\n> 求解 $x+1=2$。\n\n"
+        "> [!ANSWER]\n>\n> **答案**\n>\n> $x=1$。\n>\n> **解析步骤**\n>\n> 两边减一。\n\n"
+        "游离的答案 $x=1$。\n"
+    )
+
+    async def fake_enhance(draft, **kwargs):
+        return (
+            EnhancedChapterDraft(chapter_index=draft.chapter_index, title=draft.title, markdown=draft.markdown),
+            AssetManifest(),
+            PracticeManifest(),
+        )
+
+    async def fake_publish(*args, **kwargs):
+        return None
+
+    def capture_prefetch(**kwargs):
+        prefetch_args.update(kwargs)
+        return True
+
+    monkeypatch.setattr(enhance_chapters, "enhance_chapter_draft", fake_enhance)
+    monkeypatch.setattr(enhance_chapters, "update_knowledge_build_status", lambda *args, **kwargs: None)
+    monkeypatch.setattr(enhance_chapters, "upsert_knowledge_build_chapter_preview", lambda *args, **kwargs: None)
+    monkeypatch.setattr(enhance_chapters, "upsert_knowledge_build_chapter_progress", lambda *args, **kwargs: None)
+    monkeypatch.setattr(enhance_chapters, "append_knowledge_build_recent_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(enhance_chapters, "start_docgen_kg_prefetch", capture_prefetch)
+    monkeypatch.setattr(enhance_chapters, "publish_docgen_progress", fake_publish)
+    node = enhance_chapters.build_enhance_chapters_node(
+        context=WorkflowContext(workflow_name="digest.docgen", course_id="test-course")
+    )
+
+    result = await node({
+        "course_id": "test-course",
+        "requested_at": datetime(2026, 4, 29, tzinfo=timezone.utc),
+        "build_session_id": "test-build",
+        "unit_test_chapter_drafts": [ChapterDraft(chapter_index=1, title="方程", markdown=markdown).model_dump()],
+    })
+
+    assert result["kg_prefetch_status"] == "running_from_enhanced_chapters"
+    assert result["enhanced_chapter_drafts"][0]["markdown"] == markdown
+    assert "章末测试格式需要核对" in prefetch_args["chapters"][0]["markdown"]
 
 
 def test_review_sends_only_single_chapter_payload() -> None:
@@ -1995,7 +2051,7 @@ async def test_document_consistency_llm_review_adds_document_actions(monkeypatch
     assert captured_kwargs["response_model"] is LLMDocumentConsistencyReviewResult
     assert "A 表示矩阵" in captured_messages[1]["content"]
     assert "A 表示面积" in captured_messages[1]["content"]
-    assert "遮住现有答案再独立作答" in captured_messages[1]["content"]
+    assert "对可疑题目先遮住现有答案再独立作答" in captured_messages[1]["content"]
     assert "题解最终结论与给定答案一致" in captured_messages[1]["content"]
     assert "markdown_excerpt" not in captured_messages[1]["content"]
     assert report.passed is False
@@ -2278,6 +2334,46 @@ async def test_repair_node_does_not_reextract_unchanged_chapters(monkeypatch) ->
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("failure_stage", ["snapshot", "start"])
+async def test_prepare_knowledge_graph_does_not_block_document_on_prefetch_failure(monkeypatch, failure_stage: str) -> None:
+    def snapshot(**kwargs):
+        if failure_stage == "snapshot":
+            raise RuntimeError("snapshot unavailable")
+        return [], {"prefetch_status": "missing"}
+
+    def start(**kwargs):
+        raise RuntimeError("prefetch start unavailable")
+
+    async def publish(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(prepare_knowledge_graph, "get_settings", lambda: SimpleNamespace(
+        knowledge_graph=SimpleNamespace(sync_after_docgen=True, prefetch_during_docgen=True),
+    ))
+    monkeypatch.setattr(prepare_knowledge_graph, "snapshot_docgen_kg_prefetch", snapshot)
+    monkeypatch.setattr(prepare_knowledge_graph, "start_docgen_kg_prefetch", start)
+    monkeypatch.setattr(prepare_knowledge_graph, "update_knowledge_build_status", lambda *args, **kwargs: None)
+    monkeypatch.setattr(prepare_knowledge_graph, "append_knowledge_build_recent_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(prepare_knowledge_graph, "publish_docgen_progress", publish)
+    node = prepare_knowledge_graph.build_prepare_knowledge_graph_node(
+        context=WorkflowContext(workflow_name="digest.docgen", course_id="kg-prefetch-failure")
+    )
+    result = await node({
+        "course_id": "kg-prefetch-failure",
+        "requested_at": datetime(2026, 4, 29, tzinfo=timezone.utc),
+        "build_session_id": "test-build",
+        "reviewed_chapter_drafts": [ReviewedChapterDraft(
+            chapter_index=1, title="方程", markdown="# 方程\n\n正文。",
+        ).model_dump(mode="json")],
+    })
+
+    assert not result.get("error")
+    assert result["kg_prefetch_status"] == ("snapshot_failed" if failure_stage == "snapshot" else "start_failed")
+    assert result["kg_prefetch_ready"] is False
+    assert result["docgen_kg_draft"]["ready"] is False
+
+
+@pytest.mark.anyio
 async def test_prepare_knowledge_graph_starts_missing_prefetch_but_defers_quality_ready_draft(monkeypatch) -> None:
     snapshot_calls = 0
     captured: dict[str, object] = {}
@@ -2462,7 +2558,7 @@ def _prepare_knowledge_graph_finalize_failure_case(
 
 
 @pytest.mark.anyio
-async def test_prepare_knowledge_graph_routes_finalize_failure_to_rollback(monkeypatch) -> None:
+async def test_prepare_knowledge_graph_finalize_failure_does_not_block_document(monkeypatch) -> None:
     node, state = _prepare_knowledge_graph_finalize_failure_case(
         monkeypatch,
         progress_failure=RuntimeError("progress store unavailable"),
@@ -2470,11 +2566,12 @@ async def test_prepare_knowledge_graph_routes_finalize_failure_to_rollback(monke
 
     result = await node(state)
 
-    assert result["error"] == "knowledge_graph_prepare_finalize_failed"
+    assert not result.get("error")
     assert result["cancel_after_rollback"] is False
+    assert result["docgen_kg_draft"] == {} and result["kg_prefetch_ready"] is False
     assert result["kg_draft_early_persist_metrics"]["skip_reason"] == "deferred_until_document_publish"
     assert result["kg_draft_early_persist_metrics"]["persisted"] == 0
-    assert graph.route_after_step(result) == "fail"
+    assert graph.route_after_step(result) == "continue"
 
 
 @pytest.mark.anyio
@@ -3271,19 +3368,13 @@ async def test_repair_replacement_cannot_change_another_section_or_rename_target
 
 
 @pytest.mark.anyio
-async def test_sprint_repair_expands_objectively_short_chapter(monkeypatch) -> None:
+async def test_sprint_repair_records_chapter_length_warning_without_a_rewrite(monkeypatch) -> None:
     calls = 0
 
     async def fake_completion(*args, **kwargs):
         nonlocal calls
         calls += 1
-        return repair._LocalMarkdownPatch(
-            status="patch",
-            patch_markdown=(
-                "## 定义域的边界判断\n\n"
-                "先列出表达式有意义的条件，再求这些条件的交集，并用边界值回代检查。"
-            ),
-        )
+        raise AssertionError("a length warning should not call the model")
 
     monkeypatch.setattr(repair, "acompletion_with_fallback", fake_completion)
     chapter = ReviewedChapterDraft(
@@ -3306,11 +3397,11 @@ async def test_sprint_repair_expands_objectively_short_chapter(monkeypatch) -> N
         allow_llm_patches=False,
     )
 
-    assert calls == 1
-    assert unresolved == []
-    assert updated_actions[0].status == "applied"
-    assert traces[0].llm_attempted is True
-    assert "## 定义域的边界判断" in repaired[0].markdown
+    assert calls == 0
+    assert unresolved
+    assert updated_actions[0].status == "recorded"
+    assert traces[0].llm_attempted is False
+    assert repaired[0].markdown == chapter.markdown
 
 
 @pytest.mark.anyio

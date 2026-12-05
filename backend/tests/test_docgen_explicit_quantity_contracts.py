@@ -5,7 +5,6 @@ from __future__ import annotations
 from importlib import import_module
 
 import pytest
-from markdown_it import MarkdownIt
 
 from app.shared.infra.execution import TracedExecutionContext
 from app.shared.infra.workflow.context import WorkflowContext
@@ -35,7 +34,6 @@ from app.workflows.digest.docgen.lib.unit_test_generation import generate_chapte
 from app.workflows.digest.docgen.lib.unit_tests import (
     ChapterUnitTestItem, ChapterUnitTestSet, append_unit_test_markdown, render_unit_test_markdown,
 )
-from app.workflows.digest.docgen.lib.writer import _explicit_writer_contract_issues
 from app.workflows.digest.docgen.nodes import assemble_chapter_tasks, build_chapter_execution_briefs, merge_review
 from app.workflows.digest.docgen.prompts.chapter_review import build_chapter_review_messages
 from app.workflows.digest.docgen.prompts.document_review import build_document_review_messages
@@ -376,20 +374,19 @@ def test_explicit_minimum_is_not_lowered_by_default_maximum() -> None:
     assert task.max_word_count >= 4000
 
 
-def test_impossible_document_budget_reports_conflict_instead_of_lowering_user_minimum() -> None:
-    with pytest.raises(chapter_planning.ChapterWordBudgetError, match="超出整本 600 字预算"):
-        _compile_brief(
-            ChapterExecutionBrief(quantity_constraints={"min_word_count": 1200, "max_word_count": 1600}),
-            build_constraints={"target_total_words": 600},
-        )
-
-
 @pytest.mark.anyio
-async def test_task_assembly_stops_before_generation_for_impossible_word_budget() -> None:
+async def test_task_assembly_keeps_chapter_minimum_when_document_length_target_conflicts(monkeypatch) -> None:
+    async def fake_progress(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(assemble_chapter_tasks, "update_knowledge_build_status", lambda *args, **kwargs: None)
+    monkeypatch.setattr(assemble_chapter_tasks, "append_knowledge_build_recent_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(assemble_chapter_tasks, "publish_docgen_progress", fake_progress)
     node = assemble_chapter_tasks.build_assemble_chapter_tasks_node(context=WorkflowContext(
         workflow_name="digest.docgen", course_id="course_word_conflict",
     ))
     result = await node({
+        "course_id": "course_word_conflict", "requested_at": "2026-10-11T00:00:00Z",
         "docgen_context": {"course_name": TITLE, "build_constraints": {"target_total_words": 600}},
         "chapter_assignments": [{"chapter_index": 1, "title": TITLE}],
         "locked_titles": [LockedChapterTitle(chapter_index=1, confirmed_title=TITLE, enhanced_title=TITLE).model_dump()],
@@ -398,9 +395,11 @@ async def test_task_assembly_stops_before_generation_for_impossible_word_budget(
             quantity_constraints={"min_word_count": 1200, "max_word_count": 1600},
         ).model_dump()],
     })
-    assert "超出整本 600 字预算" in result["error"]
-    assert "chapter_tasks" not in result
-    assert route_after_step(result) == "fail"
+    task = result["chapter_tasks"][0]
+    assert task["min_word_count"] == 1200
+    assert 1200 <= task["target_word_count"] <= task["max_word_count"] == 1600
+    assert any("超出整本 600 字目标" in warning for warning in result["chapter_generation_plan"]["plan_mismatch_warnings"])
+    assert route_after_step(result) == "continue"
 
 
 @pytest.mark.parametrize("chapter_ranges", [
@@ -482,44 +481,32 @@ async def test_writer_preserves_repeated_code_and_output_lines(writer_module) ->
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("repair_succeeds", [True, False])
-async def test_writer_retries_section_contract_once_and_rejects_remaining_violation(repair_succeeds, writer_module) -> None:
+async def test_writer_keeps_body_when_section_count_differs(writer_module) -> None:
     calls = []
 
     async def fake_llm(messages, **_kwargs):
         calls.append(messages)
-        body = f"# {TITLE}\n\n## 索引\n正文\n\n## 切片\n正文\n"
-        if len(calls) == 1 or not repair_succeeds:
-            body += "\n## 额外总结\n重复正文\n"
-        return body
+        return f"# {TITLE}\n\n## 索引\n正文\n\n## 切片\n正文\n\n## 额外总结\n补充说明\n"
 
     runtime = writer_module.DocGenWriterRuntime(TracedExecutionContext(course_id="course_explicit_sections", llm_caller=fake_llm))
-    kwargs = dict(
+    result = await runtime.execute(
         chapter_plan={"title": TITLE, "execution_contract": {"quantity_constraints": {"body_section_count": 2}}},
         dense_context="", digest_mode="sprint",
     )
-    if repair_succeeds:
-        result = await runtime.execute(**kwargs)
-        headings = [t for t in MarkdownIt().parse(result.content) if t.type == "heading_open" and t.tag == "h2"]
-        assert len(headings) == 2
-        assert result.metadata["writer_contract_repair_attempted"] is True
-    else:
-        with pytest.raises(writer_module.DocGenWriterNoContentError, match="still violates explicit contract"):
-            await runtime.execute(**kwargs)
-    assert len(calls) == 2
-    assert "当前为 3 个" in calls[-1][-1]["content"]
+    assert "额外总结" in result.content
+    assert len(calls) == 1
 
 
 def test_section_count_ignores_headings_inside_code_fences() -> None:
     body = "# Python\n\n## 索引\n正文\n\n## 切片\n正文\n\n```text\n## literal heading\n```\n"
-    assert _explicit_writer_contract_issues(body, {"quantity_constraints": {"body_section_count": 2}}) == []
+    assert explicit_chapter_structure_issues(body, ChapterQuantityConstraints(body_section_count=2)) == []
 
 
 def test_word_budget_does_not_mistake_code_and_markup_for_prose_length() -> None:
     body = "# Python\n\n## 索引\n" + "讲解" * 30 + "\n\n```python\n" + "print(1)\n" * 20 + "```\n"
-    assert _explicit_writer_contract_issues(body, {
-        "quantity_constraints": {"body_section_count": 1, "min_word_count": 40, "max_word_count": 90},
-    }) == []
+    assert explicit_chapter_structure_issues(body, ChapterQuantityConstraints(
+        body_section_count=1, min_word_count=40, max_word_count=90,
+    )) == []
 
 
 def _published_chapter(*, extra_section: bool = False, question_count: int = 2) -> ReviewedChapterDraft:
@@ -566,22 +553,20 @@ async def test_merge_gate_checks_final_draft_after_enhancement_and_repairs(
         "course_id": "course_final_quantities", "requested_at": "2026-10-11T00:00:00Z", "digest_mode": "sprint",
         "reviewed_chapter_drafts": [chapter.model_dump(mode="json")],
         "chapter_tasks": [task.model_dump(mode="json")],
-        # Even a repair marked as applied must not bypass the final structural gate.
+        # Report quantity mismatches even after a content repair has been applied.
         "review_actions": [ReviewAction(action_type="section_patch", severity="error", status="applied").model_dump()],
     })
-    assert result["merge_review_report"]["passed"] is expected
-    assert route_after_step(result) == ("continue" if expected else "fail")
+    assert result["merge_review_report"]["passed"] is True
+    assert route_after_step(result) == "continue"
     if not expected:
-        assert "chapter_metadatas" not in result
-        assert "merged_markdown" not in result
-        assert "发布前检查未通过" in result["error"]
+        assert "[!WARNING]" in result["merged_markdown"]
     else:
         assert result["chapter_metadatas"][0]["quantity_constraints"]["body_section_count"] == 2
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("llm_fails", [False, True])
-async def test_quantity_rule_errors_survive_semantic_reviewer_success_or_failure(monkeypatch, llm_fails) -> None:
+async def test_quantity_mismatch_is_reported_at_merge_without_blocking(monkeypatch, llm_fails) -> None:
     async def fake_review(*args, **kwargs):
         if llm_fails:
             raise RuntimeError("reviewer unavailable")
@@ -589,14 +574,21 @@ async def test_quantity_rule_errors_survive_semantic_reviewer_success_or_failure
 
     monkeypatch.setattr(quality, "acompletion_with_fallback", fake_review)
     task = _compile_brief(ChapterExecutionBrief(quantity_constraints={"chapter_end_question_count": 2}))
+    chapters = [_published_chapter(question_count=4)]
+    tasks = [task.model_dump(mode="json")]
     report, _, calls = await quality.review_document_consistency_with_llm(
-        reviewed_chapters=[_published_chapter(question_count=4)],
+        reviewed_chapters=chapters,
         document_backbone=DocumentBackbone(), expected_chapter_count=1,
-        chapter_tasks=[task.model_dump(mode="json")],
+        chapter_tasks=tasks,
     )
     assert calls == (2 if llm_fails else 1)
-    assert report.passed is False
-    assert any(item["severity"] == "error" and "当前为 4 道" in item["detail"] for item in report.issues)
+    assert report.passed is True
+    assert report.issues == []
+    merged = quality.build_merge_review_report(
+        enhanced_chapters=chapters, expected_chapter_count=1, plan="", chapter_tasks=tasks,
+    )
+    assert merged.passed is True
+    assert any(item.severity == "warning" and "当前为 4 道" in item.detail for item in merged.issues)
 
 
 @pytest.mark.anyio
@@ -656,16 +648,23 @@ async def test_quantity_review_recovers_with_primary_after_reason_timeout(monkey
 
 
 @pytest.mark.parametrize("status", ["recorded", "skipped", "downgraded", "applied"])
-def test_unresolved_review_errors_cannot_be_downgraded_to_publish_warnings(status) -> None:
+@pytest.mark.parametrize("anchor", ["## 切片", "## 找不到的小节", "## 示例标题"])
+def test_unresolved_review_errors_block_only_with_a_real_section_target(status, anchor) -> None:
+    chapter = _published_chapter()
+    chapter.markdown = chapter.markdown.replace("## 切片", "```markdown\n## 示例标题\n```\n\n## 切片")
     report = quality.build_merge_review_report(
-        enhanced_chapters=[_published_chapter()], expected_chapter_count=1, plan="",
+        enhanced_chapters=[chapter], expected_chapter_count=1, plan="",
         review_actions=[ReviewAction(
-            action_type="section_patch", severity="error", status=status, reason="例题数量不符合用户合同。",
+            action_type="section_patch", severity="error", status=status, chapter_index=1,
+            target_anchor=anchor, reason="切片的结束下标被错误地解释为包含该元素。",
         )],
     )
-    assert report.passed is (status == "applied")
-    if status != "applied":
-        assert report.decision == "fail"
+    blocked = status != "applied" and anchor == "## 切片"
+    assert report.passed is not blocked
+    issues = [issue for issue in report.issues if issue.issue_type == "unresolved_review_error"]
+    assert [issue.severity for issue in issues] == ([] if status == "applied" else ["error" if blocked else "warning"])
+    if blocked:
+        assert "第 1 章「切片」" in issues[0].detail
 
 
 def test_final_structure_count_ignores_literal_markers_and_nested_headings() -> None:

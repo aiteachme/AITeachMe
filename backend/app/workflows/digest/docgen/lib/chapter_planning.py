@@ -290,25 +290,21 @@ def compose_seed_plan_and_backbone_agenda(
     return plan_seed, task_seeds, agenda
 
 
-class ChapterWordBudgetError(ValueError):
-    """Explicit chapter minimums cannot fit the confirmed document budget."""
-
-
 def _explicit_chapter_word_caps(
     *,
     total_words: object,
     chapters: Sequence[Mapping[str, Any]],
     briefs_by_index: Mapping[int, ChapterExecutionBrief],
-) -> dict[int, int]:
+) -> tuple[dict[int, int], str]:
     try:
         total = int(total_words or 0)
     except (TypeError, ValueError):
-        return {}
+        return {}, ""
     if total <= 0 or not chapters or not any(
         brief.quantity_constraints.min_word_count is not None or brief.quantity_constraints.max_word_count is not None
         for brief in briefs_by_index.values()
     ):
-        return {}
+        return {}, ""
     bounds: dict[int, tuple[int, int]] = {}
     for index, chapter in enumerate(chapters, start=1):
         chapter_index = int(chapter.get("chapter_index", index) or index)
@@ -319,7 +315,7 @@ def _explicit_chapter_word_caps(
         bounds[chapter_index] = (lower, upper)
     minimum_total = sum(lower for lower, _ in bounds.values())
     if minimum_total > total:
-        raise ChapterWordBudgetError(f"各章最低篇幅合计至少 {minimum_total} 字，超出整本 {total} 字预算。请调整确认方案中的篇幅要求。")
+        return {}, f"各章最低篇幅合计至少 {minimum_total} 字，超出整本 {total} 字目标，本次按各章篇幅要求生成。"
     goal = min(total, sum(upper for _, upper in bounds.values()))
     equal_share = max(1, round(total / len(bounds)))
     caps = {index: min(upper, max(lower, equal_share)) for index, (lower, upper) in bounds.items()}
@@ -336,7 +332,7 @@ def _explicit_chapter_word_caps(
             change = min(share, abs(remaining), upper - caps[index] if increasing else caps[index] - lower)
             caps[index] += change if increasing else -change
             remaining += -change if increasing else change
-    return caps
+    return caps, ""
 
 
 def assemble_chapter_generation_plan(
@@ -357,8 +353,10 @@ def assemble_chapter_generation_plan(
     mode_profile = get_docgen_mode_profile(docgen_context.digest_mode)
     chapter_format = list(mode_profile.chapter_format)
     global_rules = mode_profile.writing_rules
-    explicit_word_caps = _explicit_chapter_word_caps(
-        total_words=(docgen_context.build_constraints or {}).get("target_total_words"),
+    build_constraints = dict(docgen_context.build_constraints or {})
+    explicit_total_words = build_constraints.get("target_total_words")
+    explicit_word_caps, budget_warning = _explicit_chapter_word_caps(
+        total_words=explicit_total_words,
         chapters=confirmed_chapters,
         briefs_by_index=briefs_by_index,
     )
@@ -366,6 +364,9 @@ def assemble_chapter_generation_plan(
     seed_by_index = {int(seed.chapter_index): seed for seed in task_seeds}
     tasks: list[ChapterGenerationTask] = []
     warnings = clean_string_list(plan_mismatch_warnings or [])
+    if budget_warning:
+        warnings.append(budget_warning)
+        explicit_total_words = None
     for index, chapter in enumerate(confirmed_chapters, start=1):
         chapter_index = int(chapter.get("chapter_index", index) or index)
         confirmed_title = resolve_effective_chapter_title(chapter, chapter_index=chapter_index)
@@ -378,8 +379,6 @@ def assemble_chapter_generation_plan(
         brief = briefs_by_index.get(chapter_index)
         if brief is None:
             raise ValueError(f"missing execution brief for chapter {chapter_index}")
-        build_constraints = dict(docgen_context.build_constraints or {})
-        explicit_total_words = build_constraints.get("target_total_words")
         min_words, target_words = mode_profile.word_budget(
             chapter_count=chapter_count,
             depth_level=intent_profile.depth_level,
@@ -611,7 +610,6 @@ def estimate_quality_from_markdown(markdown: str, *, required_points: Sequence[s
 
 
 __all__ = [
-    "ChapterWordBudgetError",
     "assemble_chapter_generation_plan",
     "compose_seed_plan_and_backbone_agenda",
     "estimate_quality_from_markdown",

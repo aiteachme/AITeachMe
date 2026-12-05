@@ -12,10 +12,6 @@ from app.workflows.digest.docgen.lib.models import ChapterQuantityConstraints
 from app.workflows.digest.docgen.lib.unit_tests import unit_test_structure_issues
 
 
-class ChapterQuantityContractError(RuntimeError):
-    """Raised when final publication formatting violates explicit quantities."""
-
-
 @dataclass(frozen=True)
 class ExplicitChapterEndQuestionContract:
     """A quantity contract extracted from an untrusted natural-language handoff."""

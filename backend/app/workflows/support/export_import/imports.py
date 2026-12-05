@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import re
 import time
 import tempfile
 import uuid
 import zipfile
-from contextlib import nullcontext
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +21,7 @@ from pydantic import ValidationError
 from sqlalchemy import inspect
 from sqlmodel import Session, select
 
-from app.models import ChatSession, Course, KnowledgeDocument, RawFile, RetrievalChunk
+from app.models import ChatSession, Course, KnowledgeDocument, QuestionKnowledgeUnitLink, RawFile, RetrievalChunk
 from app.repositories.knowledge import knowledge_repo
 from app.repositories import initial_exam_repo
 from app.schemas.export_import import ImportOptions, ImportResultData
@@ -58,6 +61,7 @@ from app.workflows.support.export_import.exports import (
 )
 from app.workflows.support.export_import.limits import (
     MAX_IMPORT_ARCHIVE_MEMBERS,
+    MAX_IMPORTED_ASSET_BYTES,
     MAX_IMPORT_PACKAGE_BYTES,
     MAX_IMPORT_PACKAGE_SIZE_MB,
 )
@@ -67,7 +71,7 @@ logger = structlog.get_logger()
 _DOCGEN_COVER_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 _SHARE_ASSET_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 _SHARE_ASSET_ROOT = "share_assets"
-MAX_IMPORTED_SHARE_ASSET_BYTES = 16 * 1024 * 1024
+MAX_IMPORTED_SHARE_ASSET_BYTES = MAX_IMPORTED_ASSET_BYTES
 _IMPORT_EMBEDDING_BATCH_SIZE = 1
 _IMPORT_EMBEDDING_MAX_CONCURRENCY = 1
 _IMPORT_EMBEDDING_FOREGROUND_SLOT_RESERVE = 2
@@ -175,6 +179,18 @@ def _restore_missing_published_source(
     })
 
 
+@contextmanager
+def _temporary_import_directory():
+    temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    try:
+        yield Path(temp_dir.name)
+    finally:
+        try:
+            temp_dir.cleanup()
+        except OSError:
+            logger.exception("course_import_temp_directory_cleanup_failed")
+
+
 def import_course(
     session: Session,
     *,
@@ -192,9 +208,7 @@ def import_course(
 
     options = options or ImportOptions()
 
-    with tempfile.TemporaryDirectory() as tmpdir_str:
-        tmpdir = Path(tmpdir_str)
-
+    with _temporary_import_directory() as tmpdir:
         try:
             with zipfile.ZipFile(file_path, "r") as zf:
                 _safe_extract_archive(zf, tmpdir)
@@ -210,6 +224,7 @@ def import_course(
 
         new_course_id = _create_unique_course_id(session)
         new_name = (options.new_course_name or manifest.course.name or "导入课程").strip() or "导入课程"
+        legacy_subject = bool((manifest.model_extra or {}).get("subject")) and not (tmpdir / "db" / "course.json").exists()
 
         id_map: dict[str, dict[Any, Any]] = {}
         imported_counts: dict[str, int] = {}
@@ -224,7 +239,18 @@ def import_course(
                     _validate_imported_question_types(table_name, _read_table_records(db_file, table_name))
             for spec in TABLE_REGISTRY:
                 db_file = tmpdir / "db" / f"{spec.name}.json"
-                records = _read_table_records(db_file, spec.name) if db_file.exists() else []
+                if legacy_subject and spec.name == "course":
+                    legacy_file = tmpdir / "db" / "subject.json"
+                    records = _read_table_records(legacy_file, "subject") if legacy_file.exists() else []
+                    if len(records) != 1 or str(records[0].get("slug") or "") != manifest.course.course_id:
+                        raise InvalidImportPackageError("旧版课程包的课程信息缺失或不一致。")
+                    records[0]["id"] = manifest.course.course_id
+                elif legacy_subject and spec.name == "course_file" and not db_file.exists():
+                    legacy_files = tmpdir / "db" / "raw_file.json"
+                    raw_records = _read_table_records(legacy_files, "raw_file") if legacy_files.exists() else []
+                    records = [{"id": item["id"], "file_id": item["id"]} for item in raw_records if item.get("id") is not None]
+                else:
+                    records = _read_table_records(db_file, spec.name) if db_file.exists() else []
                 if spec.name == "raw_file":
                     _restore_missing_published_source(
                         records, extract_dir=tmpdir, course_id=manifest.course.course_id,
@@ -250,6 +276,10 @@ def import_course(
                 )
                 imported_counts[spec.name] = count
 
+            if legacy_subject and not (tmpdir / "db" / "question_knowledge_unit_link.json").exists():
+                link_count = _import_legacy_question_links(session, tmpdir=tmpdir, id_map=id_map, warnings=warnings)
+                if link_count:
+                    imported_counts["question_knowledge_unit_link"] = link_count
             legacy_plan_count = _import_legacy_confirmed_build_plans(
                 session,
                 tmpdir=tmpdir,
@@ -272,7 +302,19 @@ def import_course(
                 new_course_id,
                 user_id=user_id,
                 file_id_map=id_map.get("raw_file", {}),
+                warnings=warnings,
+                legacy_subject=legacy_subject,
             )
+            if legacy_subject and not imported_counts.get("retrieval_chunk"):
+                chunk_count, added_source = _backfill_legacy_retrieval_chunks(
+                    session, course_id=new_course_id, user_id=user_id, id_map=id_map,
+                )
+                if chunk_count:
+                    imported_counts["retrieval_chunk"] = chunk_count
+                    imported_counts["raw_file"] = imported_counts.get("raw_file", 0) + int(added_source)
+                    warnings.append("旧版课程的检索切片已根据正文重建，历史对话中的资料引用可能无法完全恢复。")
+                else:
+                    warnings.append("旧版课程包未包含可重建的检索正文，部分资料检索可能不可用。")
             ensure_published_knowledge_manifest(
                 session,
                 course_id=new_course_id,
@@ -342,6 +384,119 @@ def import_course(
             imported_counts=imported_counts,
             warnings=warnings,
         )
+
+
+def _import_legacy_question_links(
+    session: Session,
+    *,
+    tmpdir: Path,
+    id_map: dict[str, dict[Any, Any]],
+    warnings: list[str],
+) -> int:
+    """Restore question-to-knowledge links embedded in subject-era records."""
+
+    count = 0
+    skipped = 0
+    seen: set[tuple[str, Any, Any]] = set()
+    for table_name, question_field in (
+        ("question_template", "question_template_id"),
+        ("exam_paper_item", "exam_paper_item_id"),
+    ):
+        path = tmpdir / "db" / f"{table_name}.json"
+        if not path.exists():
+            continue
+        for record in _read_table_records(path, table_name):
+            question_id = _lookup_imported_id(record.get("id"), id_map.get(table_name) or {})
+            if question_id is None:
+                continue
+            raw_refs = record.get("knowledge_unit_refs_json") or []
+            try:
+                refs = json.loads(raw_refs) if isinstance(raw_refs, str) else raw_refs
+            except (TypeError, ValueError):
+                refs = []
+            refs = [item for item in refs if isinstance(item, dict)] if isinstance(refs, list) else []
+            if not refs and record.get("knowledge_unit_id") is not None:
+                refs = [{"knowledge_unit_id": record["knowledge_unit_id"], "coverage_weight": 1.0}]
+            for ref in refs:
+                unit_id = _lookup_imported_id(ref.get("knowledge_unit_id"), id_map.get("knowledge_unit") or {})
+                if unit_id is None:
+                    skipped += 1
+                    continue
+                key = (question_field, question_id, unit_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    weight = float(ref.get("coverage_weight", 1.0))
+                except (TypeError, ValueError):
+                    weight = 1.0
+                if not math.isfinite(weight):
+                    weight = 1.0
+                session.add(QuestionKnowledgeUnitLink(
+                    **{question_field: question_id}, knowledge_unit_id=unit_id,
+                    coverage_weight=max(0.0, min(1.0, weight)),
+                ))
+                count += 1
+    if count:
+        session.flush()
+    if skipped:
+        warnings.append(f"旧版课程有 {skipped} 条题目知识点关联缺少对应知识点，已跳过。")
+    return count
+
+
+def _backfill_legacy_retrieval_chunks(
+    session: Session,
+    *,
+    course_id: str,
+    user_id: str,
+    id_map: dict[str, dict[Any, Any]],
+) -> tuple[int, bool]:
+    """Rebuild missing subject-era text chunks using the canonical section splitter."""
+
+    from app.workflows.digest.common.prepare import normalize_markdown_content
+    from app.workflows.digest.common.section_splitter import split_into_sections
+
+    file_ids = set((id_map.get("raw_file") or {}).values())
+    sources = list(session.exec(select(RawFile).where(RawFile.id.in_(file_ids), RawFile.user_id == user_id)).all()) if file_ids else []
+    docs = session.exec(
+        select(KnowledgeDocument)
+        .where(KnowledgeDocument.course_id == course_id, KnowledgeDocument.is_current.is_(True), KnowledgeDocument.status == "published")
+        .order_by(KnowledgeDocument.order_index, KnowledgeDocument.chapter_index, KnowledgeDocument.id)
+    ).all()
+    published_text = "\n\n".join(
+        str(doc.markdown_content or doc.content_markdown or "").strip()
+        for doc in docs if str(doc.markdown_content or doc.content_markdown or "").strip()
+    )
+    added_source = False
+    if published_text:
+        source_id = published_knowledge_docs_source_id(course_id)
+        source = session.get(RawFile, source_id)
+        if source is None:
+            source = RawFile(
+                id=source_id, user_id=user_id, origin_course_id=course_id,
+                filename="课程知识文档.md", filetype="markdown", file_path="",
+                markdown_content=normalize_markdown_content(published_text),
+            )
+            session.add(source)
+            session.flush()
+            added_source = True
+        if all(item.id != source.id for item in sources):
+            sources.append(source)
+
+    count = 0
+    for source in sources:
+        markdown = normalize_markdown_content(source.markdown_content or "")
+        for section in split_into_sections(markdown, file_id=source.id, filename=source.filename):
+            session.add(RetrievalChunk(
+                course_id=course_id, file_id=source.id, title=section.title,
+                level=section.level, header_path=section.header_path,
+                chunk_index=section.chunk_index, digest_chunk_uid=section.digest_chunk_uid,
+                content=section.normalized_content,
+            ))
+            count += 1
+    if count:
+        session.flush()
+    return count, added_source
 
 
 def _reconcile_imported_planner_metadata(
@@ -497,7 +652,10 @@ def _import_legacy_confirmed_build_plans(
 
 
 def _lookup_imported_id(old_id: Any, value_map: dict[Any, Any]) -> Any | None:
-    new_id = value_map.get(old_id)
+    try:
+        new_id = value_map.get(old_id)
+    except TypeError:
+        return None
     if new_id is None and isinstance(old_id, str) and old_id.isdigit():
         new_id = value_map.get(int(old_id))
     if new_id is None and isinstance(old_id, int):
@@ -616,6 +774,8 @@ def _unpack_files(
     *,
     user_id: str,
     file_id_map: dict[Any, Any],
+    warnings: list[str] | None = None,
+    legacy_subject: bool = False,
 ) -> None:
     """Write packaged files into ContentStore using remapped file ids."""
 
@@ -630,40 +790,133 @@ def _unpack_files(
         if (
             raw_file is None
             or raw_file.user_id != user_id
-            or raw_file.origin_course_id != new_course_id
         ):
             return None
         return raw_file
 
     file_segments = _exported_raw_file_segments(extract_dir)
+    restored_segments: set[tuple[str, str]] = set()
+    skipped_assets = 0
+    missing_reused_assets = 0
+    missing_source_assets = 0
+    unfinished_files = 0
     for old_id, file_segment in file_segments.items():
         raw_file = _raw_file_for_old_id(old_id)
         if raw_file is None:
             continue
+        segment_key = (raw_file.id, file_segment)
+        if segment_key in restored_segments:
+            continue
+        restored_segments.add(segment_key)
 
+        newly_imported_file = raw_file.origin_course_id == new_course_id
         raw_dir = extract_dir / "files" / "raw_files" / file_segment
-        if raw_file.file_path and raw_dir.exists():
+        legacy_id = str(old_id) if legacy_subject and str(old_id).isdigit() else ""
+        restored_original = False
+        if newly_imported_file and raw_file.file_path and raw_dir.exists():
             raw_candidates = sorted(item for item in raw_dir.iterdir() if item.is_file() and item.stem == "raw")
             if raw_candidates:
                 run_store_sync(cs.write_bytes, raw_file.file_path, raw_candidates[0].read_bytes())
+                restored_original = True
+        elif newly_imported_file and raw_file.file_path and legacy_id:
+            extension = f".{str(raw_file.filetype or '').lstrip('.')}"
+            if re.fullmatch(r"\.[A-Za-z0-9]{1,12}", extension):
+                old_raw = extract_dir / "files" / "raw_files" / f"{legacy_id}{extension}"
+                if old_raw.is_file():
+                    run_store_sync(cs.write_bytes, raw_file.file_path, old_raw.read_bytes())
+                    restored_original = True
+
+        if newly_imported_file and raw_file.file_path and not restored_original and raw_file.status in {"pending", "processing"}:
+            raw_file.status = "failed"
+            raw_file.ingest_status = "failed"
+            raw_file.current_step = None
+            raw_file.error_message = "课程包未包含尚未解析完成的原始资料，请重新上传。"
+            session.add(raw_file)
+            unfinished_files += 1
 
         markdown_path = extract_dir / "files" / "raw_markdowns" / file_segment / "markdown.md"
-        if raw_file.markdown_path and markdown_path.exists():
+        if not markdown_path.exists() and legacy_id:
+            markdown_path = extract_dir / "files" / "raw_markdowns" / f"{legacy_id}.md"
+        if newly_imported_file and raw_file.markdown_path and markdown_path.exists():
             run_store_sync(cs.write_bytes, raw_file.markdown_path, markdown_path.read_bytes())
+            if legacy_subject and not raw_file.markdown_content:
+                try:
+                    raw_file.markdown_content = markdown_path.read_text(encoding="utf-8")
+                    session.add(raw_file)
+                except UnicodeDecodeError:
+                    if warnings is not None:
+                        warnings.append("旧版资料正文不是有效的 UTF-8，无法用于重建检索。")
 
         asset_dir = extract_dir / "files" / "assets" / file_segment
-        if raw_file.asset_dir and asset_dir.exists():
-            asset_prefix = raw_file.asset_dir.rstrip("/") + "/"
-            for asset_file in sorted(asset_dir.rglob("*")):
-                if not asset_file.is_file():
+        if not asset_dir.exists() and legacy_id:
+            asset_dir = extract_dir / "files" / "assets" / legacy_id
+        asset_files = [item for item in sorted(asset_dir.rglob("*")) if item.is_file()] if asset_dir.exists() else []
+        if newly_imported_file and raw_file.file_path and (raw_file.image_count or 0) > len(asset_files):
+            missing_source_assets += 1
+        if asset_dir.exists():
+            if not raw_file.asset_dir and newly_imported_file:
+                raw_file.asset_dir = cs.user_file_scope(user_id=user_id).asset_prefix(
+                    file_id=raw_file.id, filename=raw_file.filename,
+                ).rstrip("/")
+                session.add(raw_file)
+            asset_prefix = raw_file.asset_dir.rstrip("/") + "/" if raw_file.asset_dir else ""
+            for asset_file in asset_files:
+                if asset_file.is_symlink():
+                    raise InvalidImportPackageError("资料图片包含不安全的符号链接。")
+                suffix = asset_file.suffix.lower()
+                if suffix not in _SHARE_ASSET_IMAGE_EXTENSIONS:
+                    skipped_assets += 1
+                    continue
+                if asset_file.stat().st_size > MAX_IMPORTED_SHARE_ASSET_BYTES:
+                    raise InvalidImportPackageError("单个资料图片不能超过 16 MiB。")
+                data = asset_file.read_bytes()
+                if not _share_asset_magic_matches(suffix, data):
+                    skipped_assets += 1
                     continue
                 relative = asset_file.relative_to(asset_dir).as_posix()
-                run_store_sync(cs.write_bytes, f"{asset_prefix}{relative}", asset_file.read_bytes())
+                target_key = f"{asset_prefix}{relative}"
+                if not newly_imported_file:
+                    if not asset_prefix or not run_store_sync(cs.exists, target_key):
+                        missing_reused_assets += 1
+                    continue
+                run_store_sync(cs.write_bytes, target_key, data)
+
+    if missing_reused_assets and warnings is not None:
+        warnings.insert(0, f"复用的资料缺少 {missing_reused_assets} 个图片，请检查资料库或重新上传。")
+    if missing_source_assets and warnings is not None:
+        warnings.insert(0, f"有 {missing_source_assets} 份资料的解析图片未包含在课程包中。")
+    if unfinished_files and warnings is not None:
+        warnings.insert(0, f"有 {unfinished_files} 份资料尚未解析完成且没有原文件，请重新上传。")
+    if skipped_assets and warnings is not None:
+        warnings.insert(0, f"有 {skipped_assets} 个资料图片或附件因格式或安全限制未能恢复。")
+
+    if legacy_subject:
+        legacy_docgen_assets = extract_dir / "files" / "assets" / "docgen"
+        skipped_docgen_assets = 0
+        if legacy_docgen_assets.exists():
+            for asset_file in sorted(legacy_docgen_assets.rglob("*")):
+                if not asset_file.is_file():
+                    continue
+                suffix = asset_file.suffix.lower()
+                if suffix not in _SHARE_ASSET_IMAGE_EXTENSIONS:
+                    skipped_docgen_assets += 1
+                    continue
+                if asset_file.stat().st_size > MAX_IMPORTED_SHARE_ASSET_BYTES:
+                    raise InvalidImportPackageError("单个课程图片不能超过 16 MiB。")
+                data = asset_file.read_bytes()
+                if not _share_asset_magic_matches(suffix, data):
+                    skipped_docgen_assets += 1
+                    continue
+                relative = asset_file.relative_to(legacy_docgen_assets).as_posix()
+                run_store_sync(cs.write_bytes, f"{course_scope.namespace}/assets/docgen/{relative}", data)
+        if skipped_docgen_assets and warnings is not None:
+            warnings.insert(0, f"旧版课程有 {skipped_docgen_assets} 个图示或附件因格式或安全限制未能恢复。")
 
     _restore_share_assets(
         extract_dir,
         course_scope=course_scope,
         content_store=cs,
+        warnings=warnings,
     )
 
     src_knowledge = extract_dir / "knowledge"
@@ -720,6 +973,7 @@ def _restore_share_assets(
     *,
     course_scope: CourseStorageScope,
     content_store: Any,
+    warnings: list[str] | None = None,
 ) -> None:
     """Restore only bounded, signature-verified passive image assets."""
 
@@ -727,6 +981,7 @@ def _restore_share_assets(
     if not asset_root.exists():
         return
 
+    skipped_count = 0
     for candidate in sorted(asset_root.rglob("*")):
         if not candidate.is_file():
             continue
@@ -741,15 +996,20 @@ def _restore_share_assets(
 
         suffix = resolved.suffix.lower()
         if suffix not in _SHARE_ASSET_IMAGE_EXTENSIONS:
+            skipped_count += 1
             continue
         if resolved.stat().st_size > MAX_IMPORTED_SHARE_ASSET_BYTES:
             raise InvalidImportPackageError("单个分享图片资产不能超过 16 MiB。")
 
         data = resolved.read_bytes()
         if not _share_asset_magic_matches(suffix, data):
+            skipped_count += 1
             continue
         key = f"{course_scope.namespace}/assets/{relative.as_posix()}"
         run_store_sync(content_store.write_bytes, key, data)
+
+    if skipped_count and warnings is not None:
+        warnings.insert(0, f"有 {skipped_count} 个图示或附件因格式或安全限制未能恢复，相关内容可能无法显示。")
 
 
 def _share_asset_magic_matches(suffix: str, data: bytes) -> bool:
@@ -1024,6 +1284,30 @@ def spawn_imported_embedding_rebuild_background(
     return True
 
 
+def schedule_imported_embeddings_with_warnings(
+    background_task_registry: Any | None,
+    result: ImportResultData,
+    *,
+    scheduler: Callable[..., bool] | None = None,
+) -> None:
+    """Keep post-commit index scheduling failures separate from import success."""
+
+    try:
+        scheduled = (scheduler or spawn_imported_embedding_rebuild_background)(
+            background_task_registry,
+            course_id=result.course_id,
+            imported_counts=result.imported_counts,
+        )
+    except Exception:
+        logger.exception("course_import_embedding_schedule_failed", course_id=result.course_id)
+        result.warnings.insert(0, "课程已导入，但检索索引启动失败，部分资料检索可能不可用，请联系管理员。")
+        return
+    if scheduled:
+        result.warnings.append("课程已导入，检索索引正在后台准备，请稍后查看课程检索状态。")
+    elif int(result.imported_counts.get("retrieval_chunk", 0) or 0) > 0:
+        result.warnings.insert(0, "课程已导入，但检索索引未启动，部分资料检索可能不可用，请检查模型配置。")
+
+
 def _run_async(coro):
     """Run one coroutine safely from sync import flows."""
 
@@ -1044,5 +1328,6 @@ __all__ = [
     "cleanup_imported_course_artifacts",
     "import_course",
     "rebuild_imported_embeddings_background",
+    "schedule_imported_embeddings_with_warnings",
     "spawn_imported_embedding_rebuild_background",
 ]

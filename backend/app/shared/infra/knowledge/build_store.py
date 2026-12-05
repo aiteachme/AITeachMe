@@ -227,6 +227,7 @@ class KnowledgeBuildRuntimeStatus(BaseModel):
     started_at: datetime | None = None
     finished_at: datetime | None = None
     build_session_id: str | None = None
+    resume_checkpoint_id: str | None = None
     planner_session_id: str | None = None
     confirmed_plan_id: str | None = None
     source_file_ids: list[str] = Field(default_factory=list)
@@ -2348,6 +2349,7 @@ def clear_knowledge_runtime_artifacts(
     cs = get_content_store()
     run_store_sync(cs.delete, resolved_scope.build_manifest_key(), default=None)
     run_store_sync(cs.delete, _staged_build_manifest_key(resolved_scope), default=None)
+    run_store_sync(cs.delete_prefix, resolved_scope.knowledge_doc_key("_resume/"), default=0)
 
 
 __all__ = [

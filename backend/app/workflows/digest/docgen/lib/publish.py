@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import json
 import re
 from datetime import datetime
@@ -40,14 +41,15 @@ from app.workflows.digest.docgen.lib.presentation_policy import (
 from app.workflows.digest.docgen.lib.asset_requests import strip_asset_requests
 from app.workflows.digest.docgen.lib.public_markdown import sanitize_public_markdown
 from app.workflows.digest.docgen.lib.models import ChapterQuantityConstraints
-from app.workflows.digest.docgen.lib.quantity_contracts import (
-    ChapterQuantityContractError,
-    explicit_chapter_structure_issues,
-)
+from app.workflows.digest.docgen.lib.quantity_contracts import explicit_chapter_structure_issues
 from app.workflows.digest.docgen.lib.unit_tests import (
+    DEFERRED_UNIT_TEST_REVIEW_WARNING,
+    MISSING_UNIT_TEST_WARNING,
+    ensure_deferred_unit_test_review_warning,
     has_unit_test_heading,
     markdown_unit_test_type_quota_issues,
     normalize_published_unit_test_sections,
+    normalize_unit_test_callouts,
     unit_test_structure_issues,
 )
 from app.workflows.support.courses.learning_context import update_course_learning_context_from_docgen
@@ -93,9 +95,10 @@ def _prepare_chapter_markdown(
     focus_items: list[str] | None = None,
     quantity_constraints: dict | None = None,
     chapter_end_practice_plan: list[dict] | None = None,
+    quality_warnings: list[str] | None = None,
 ) -> str:
     had_unit_test_section = has_unit_test_heading(markdown)
-    markdown = strip_asset_requests(markdown)
+    markdown = normalize_unit_test_callouts(strip_asset_requests(markdown))
     cleaned = normalize_docgen_presentation(
         markdown,
         digest_mode=digest_mode,
@@ -111,22 +114,30 @@ def _prepare_chapter_markdown(
     )
     structured = _ensure_chapter_structure(cleaned, title=title)
     structured = strip_asset_requests(structured)
-    structured = normalize_published_unit_test_sections(structured)
+    structured = normalize_unit_test_callouts(normalize_published_unit_test_sections(structured))
+    if DEFERRED_UNIT_TEST_REVIEW_WARNING in (quality_warnings or []):
+        structured = ensure_deferred_unit_test_review_warning(structured)
     finalized = _finalize_markdown_rendering(structured)
     quantity_issues = explicit_chapter_structure_issues(
         finalized, ChapterQuantityConstraints.model_validate(quantity_constraints or {}), include_unit_test=True,
     )
     quantity_issues.extend(markdown_unit_test_type_quota_issues(finalized, chapter_end_practice_plan or []))
+    warnings = [str(item) for item in quality_warnings or [] if str(item).startswith(("自动复核待确认：", "构建提示："))]
+    if MISSING_UNIT_TEST_WARNING in (quality_warnings or []) and not has_unit_test_heading(finalized):
+        warnings.append(MISSING_UNIT_TEST_WARNING)
     if quantity_issues:
-        raise ChapterQuantityContractError(f"{title or '未命名章节'}：" + "；".join(quantity_issues))
+        warnings.append("自动检查提示数量或题答格式可能不符合要求，请核对：" + "；".join(quantity_issues[:4]))
     if had_unit_test_section or has_unit_test_heading(finalized):
         structure_issues = unit_test_structure_issues(finalized)
         if structure_issues:
-            chapter_label = str(title or "").strip() or "未命名章节"
-            raise RuntimeError(
-                "docgen_unit_test_contract_failed: "
-                f"{chapter_label}: {'；'.join(structure_issues[:4])}"
-            )
+            warnings.append("章末测试格式需要核对：" + "；".join(structure_issues[:4]))
+    if warnings:
+        cleaned_warnings = [html.escape(" ".join(item.split())) for item in dict.fromkeys(warnings)]
+        notice = "> [!WARNING]\n" + "\n".join(f"> {item}" for item in cleaned_warnings)
+        lines = finalized.splitlines()
+        insert_at = 1 if lines and lines[0].startswith("# ") else 0
+        lines[insert_at:insert_at] = ["", notice, ""]
+        finalized = "\n".join(lines).strip()
     return finalized
 
 
@@ -222,6 +233,7 @@ def build_merged_markdown(
             focus_items=focus_items,
             quantity_constraints=chapter.get("quantity_constraints"),
             chapter_end_practice_plan=chapter.get("chapter_end_practice_plan"),
+            quality_warnings=list((chapter.get("quality_signals") or {}).get("warnings") or []),
         )
         all_source_details.extend(list(chapter.get("source_details") or []))
         if markdown:
@@ -429,6 +441,7 @@ async def stage_knowledge_docs(
             title=chapter_title,
             quantity_constraints=chapter.get("quantity_constraints"),
             chapter_end_practice_plan=chapter.get("chapter_end_practice_plan"),
+            quality_warnings=list((chapter.get("quality_signals") or {}).get("warnings") or []),
             digest_mode=str(chapter.get("digest_mode") or (document_context or {}).get("digest_mode") or ""),
             focus_items=[str(item) for item in chapter.get("required_elements", []) if str(item).strip()],
         )
@@ -539,6 +552,7 @@ def publish_staged_knowledge_docs(
             title=chapter_title,
             quantity_constraints=chapter.get("quantity_constraints"),
             chapter_end_practice_plan=chapter.get("chapter_end_practice_plan"),
+            quality_warnings=list((chapter.get("quality_signals") or {}).get("warnings") or []),
             digest_mode=str(chapter.get("digest_mode") or (document_context or {}).get("digest_mode") or ""),
             focus_items=[str(item) for item in chapter.get("required_elements", []) if str(item).strip()],
         )

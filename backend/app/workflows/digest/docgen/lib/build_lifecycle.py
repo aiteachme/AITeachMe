@@ -43,6 +43,7 @@ from app.schemas.knowledge import (
 )
 from app.shared.infra.database import managed_session
 from app.shared.infra.exceptions import (
+    AITeachMeError,
     ConfirmedBuildPlanRequiredError,
     NoReadyFilesForDocGenError,
     CourseBuildLockConflictError,
@@ -88,6 +89,7 @@ from app.workflows.digest.common.contracts import normalize_digest_confirmed_pla
 from app.workflows.digest.common.file_status import is_markdown_ready_for_digest
 from app.workflows.digest.common.metrics import build_token_summary
 from app.workflows.digest.docgen.lib.asset_requests import strip_asset_requests
+from app.workflows.digest.docgen.lib.checkpoints import checkpoint_manifest_key, checkpoint_root, fingerprint
 from app.workflows.digest.docgen.lib.interactive_overlays import (
     apply_interactive_overlays_to_markdown,
     load_current_interactive_overlays,
@@ -715,6 +717,9 @@ def _resolve_runtime_build_status(
 ) -> KnowledgeBuildStatusResponse | None:
     runtime = read_knowledge_build_runtime(course_id, course_scope=course_scope)
     effective = runtime.docgen_runtime if runtime is not None else None
+    effective = _project_interrupted_docgen_status(
+        effective, course_id=course_id, session=session, course_scope=course_scope,
+    )
     if effective is None:
         build_lock = read_knowledge_build_lock(course_id, session=session, course_scope=course_scope)
     else:
@@ -753,6 +758,7 @@ def _resolve_runtime_build_status(
             build_kind=effective.build_kind,
         ),
         draft_available=bool(effective.draft_available),
+        resume_available=bool(effective.resume_checkpoint_id and effective.status != "completed"),
         progress_pct=effective.progress_pct,
         planner_session_id=effective.planner_session_id,
         confirmed_plan_id=effective.confirmed_plan_id,
@@ -761,6 +767,21 @@ def _resolve_runtime_build_status(
         mode_reason=effective.mode_reason,
         current_stage_description=effective.current_stage_description,
     )
+
+
+def _project_interrupted_docgen_status(status, *, course_id, session, course_scope):
+    """Expose an abandoned, expired lease as resumable without altering persisted state."""
+    if (status is None or status.status not in {"accepted", "running", "publishing"}
+            or not status.resume_checkpoint_id):
+        return status
+    if read_knowledge_build_lock(course_id, session=session, course_scope=course_scope) is not None:
+        return status
+    return status.model_copy(update={
+        "status": "failed", "stage": "interrupted",
+        "error_message": "上次构建已中断，可以继续尝试并复用已保存内容。",
+        "current_stage_description": "上次构建已中断，可以继续尝试并复用已保存内容。",
+        "draft_available": False,
+    })
 
 
 def _build_lane_runtime_response(
@@ -803,12 +824,18 @@ def get_knowledge_build_runtime_result(
         ) or ""
     )
     runtime = read_knowledge_build_runtime(course_id, course_scope=course_scope)
+    if runtime is not None:
+        runtime = runtime.model_copy(update={"docgen_runtime": _project_interrupted_docgen_status(
+            runtime.docgen_runtime, course_id=course_id, session=session, course_scope=course_scope,
+        )})
     graph_expected = bool(get_settings().knowledge_graph.sync_after_docgen)
     aggregate_runtime = build_aggregate_knowledge_build_status(
         runtime,
         graph_expected=graph_expected,
     )
     docgen_runtime = runtime.docgen_runtime if runtime is not None else None
+    if docgen_runtime is not None and docgen_runtime.status in {"failed", "cancelled"}:
+        draft_markdown = ""
     manifest = _resolve_current_published_manifest(
         session,
         course_id=course_id,
@@ -929,6 +956,7 @@ def trigger_docgen_build(
     confirmed_plan_id: str | None,
     build_group_id: str | None = None,
     image_understanding_enabled: bool | None = None,
+    resume_build: bool = False,
 ) -> tuple[DocGenBuildData, list[str], str]:
     """处理知识文档构建请求的同步前置阶段。
 
@@ -942,6 +970,7 @@ def trigger_docgen_build(
     planner_plan = None
     model_override = None
     chapter_progress: list[dict[str, object]] = []
+    chapter_previews: list[dict[str, object]] = []
     recent_events: list[dict[str, object]] = []
     cleaned_prompt = _clean_prompt(prompt)
     if not confirmed_plan_id:
@@ -1032,10 +1061,53 @@ def trigger_docgen_build(
             and conflict.requires_full_rebuild
             and vector_status.mode != "disabled"
         )
+        settings = get_settings()
+        checkpoint_fingerprint = fingerprint({
+            "plan": plan.model_dump(mode="json", exclude={"status", "updated_at"}),
+            "files": [{
+                "id": item.id, "updated_at": item.updated_at, "content_hash": item.content_hash,
+                "markdown_content": item.markdown_content, "markdown_uri": item.markdown_uri,
+                "parse_metadata_json": item.parse_metadata_json, "user_note": item.user_note,
+            } for item in accepted_files],
+            "image_understanding_enabled": effective_image_understanding,
+            "models": settings.models.model_dump(mode="json"),
+            "fallback_models": settings.fallback_models.model_dump(mode="json"),
+            "llm": settings.llm.model_dump(mode="json"),
+            "docgen": settings.docgen.model_dump(mode="json"),
+            "rag": settings.rag.model_dump(mode="json"),
+        })
+        store = get_content_store()
+        resume_checkpoint_id = None
+        if resume_build:
+            previous_runtime = read_knowledge_build_runtime(course.id, course_scope=course_scope)
+            previous = previous_runtime.docgen_runtime if previous_runtime is not None else None
+            resume_checkpoint_id = str(previous.resume_checkpoint_id or "") if previous is not None else ""
+            if (not previous or previous.status == "completed" or not resume_checkpoint_id
+                    or previous.confirmed_plan_id != confirmed_plan_id):
+                raise AITeachMeError(detail="没有可继续的构建记录，请重新构建。", status_code=409, error_code="DOCGEN_RESUME_UNAVAILABLE")
+            try:
+                saved_manifest = run_store_sync(store.read_json_raw, checkpoint_manifest_key(course_scope, resume_checkpoint_id))
+            except Exception:
+                saved_manifest = None
+            if not isinstance(saved_manifest, dict) or saved_manifest.get("fingerprint") != checkpoint_fingerprint:
+                raise AITeachMeError(detail="已保存的构建记录不可用，或方案、资料、模型设置已变化，请重新构建。", status_code=409, error_code="DOCGEN_RESUME_MISMATCH")
+            chapter_progress = list(previous.chapter_progress or chapter_progress)
+            chapter_previews = list(previous.chapter_previews or [])
         if force_full_rebuild:
             clear_chunk_vector_metadata(session, course_id=course.id)
+        if not resume_build:
+            try:
+                run_store_sync(store.delete_prefix, checkpoint_root(course_scope))
+                candidate = uuid.uuid4().hex
+                run_store_sync(store.write_json_raw, checkpoint_manifest_key(course_scope, candidate), {
+                    "version": 1, "fingerprint": checkpoint_fingerprint,
+                })
+                resume_checkpoint_id = candidate
+            except Exception:
+                logger.exception("docgen_checkpoint_prepare_failed", course_id=course.id)
         build_data = DocGenBuildData(
             image_understanding_enabled=effective_image_understanding,
+            resume_checkpoint_id=resume_checkpoint_id,
             accepted_file_ids=accepted_file_ids,
             ready_file_count=ready_file_count,
             prompt=cleaned_prompt,
@@ -1060,6 +1132,7 @@ def trigger_docgen_build(
             status="accepted",
             stage="build_accepted",
             image_understanding_enabled=effective_image_understanding,
+            resume_checkpoint_id=resume_checkpoint_id,
             error_message=None,
             draft_available=False,
             source_file_ids=accepted_file_ids,
@@ -1072,6 +1145,7 @@ def trigger_docgen_build(
             model_override=model_override,
             plan=planner_plan,
             chapter_progress=chapter_progress,
+            chapter_previews=chapter_previews,
             recent_events=recent_events,
             current_stage_description=(
                 "方案已确认，当前没有本地资料，将优先执行联网研究。"
@@ -1123,6 +1197,8 @@ async def run_docgen_background(
     image_understanding_enabled: bool = False,
     user_id: str | None = None,
     background_task_registry: Any | None = None,
+    resume_checkpoint_id: str | None = None,
+    resume_build: bool = False,
 ) -> None:
     """后台执行 DocGen 构建生命周期。
 
@@ -1231,7 +1307,6 @@ async def run_docgen_background(
             confirmed_plan_id=confirmed_plan_id,
             status="building",
         )
-        _clear_docgen_staging_safely(course_id, course_scope=course_scope)
         _write_docgen_status(
             course_id,
             requested_at=requested_at,
@@ -1246,6 +1321,7 @@ async def run_docgen_background(
             model_override=resolved_model_override,
             error_message=None,
             draft_available=False,
+            resume_checkpoint_id=resume_checkpoint_id,
             source_file_ids=file_ids,
             prompt=prompt,
         )
@@ -1294,6 +1370,8 @@ async def run_docgen_background(
             confirmed_plan_id=confirmed_plan_id,
             digest_mode=resolved_digest_mode,
             model_override=resolved_model_override,
+            resume_checkpoint_id=resume_checkpoint_id,
+            resume_build=resume_build,
         )
         if result.failed:
             cancel_docgen_kg_prefetch(course_id=course_id, build_session_id=build_session_id)
@@ -1353,7 +1431,6 @@ async def run_docgen_background(
                     current_stage_description="知识文档已发布完成。",
                 )
             else:
-                _clear_docgen_staging_safely(course_id, course_scope=course_scope)
                 _write_docgen_status(
                     course_id,
                     requested_at=requested_at,
@@ -1508,7 +1585,6 @@ async def run_docgen_background(
                 current_stage_description="知识文档已发布完成。",
             )
         else:
-            _clear_docgen_staging_safely(course_id, course_scope=course_scope)
             _write_docgen_status(
                 course_id,
                 requested_at=requested_at,
@@ -1597,7 +1673,6 @@ async def run_docgen_background(
                 current_stage_description="知识文档已发布完成。",
             )
         else:
-            _clear_docgen_staging_safely(course_id, course_scope=course_scope)
             _write_docgen_status(
                 course_id,
                 requested_at=requested_at,
@@ -1686,7 +1761,10 @@ def get_docgen_result(
 
     course_scope = course_scope or resolve_course_storage_scope(course_id, session=session)
     runtime = read_knowledge_build_runtime(course_id, course_scope=course_scope)
-    docgen_build_status = runtime.docgen_runtime if runtime is not None else None
+    docgen_build_status = _project_interrupted_docgen_status(
+        runtime.docgen_runtime if runtime is not None else None,
+        course_id=course_id, session=session, course_scope=course_scope,
+    )
     manifest = _resolve_current_published_manifest(
         session,
         course_id=course_id,
@@ -1727,7 +1805,7 @@ def get_docgen_result(
                     error=str(exc),
                 )
     draft_markdown = ""
-    if include_draft:
+    if include_draft and (docgen_build_status is None or docgen_build_status.status not in {"failed", "cancelled"}):
         cs = get_content_store()
         draft_key = course_scope.knowledge_build_prefix() + "merged_knowledge_base.md"
         draft_markdown = sanitize_public_markdown(

@@ -27,7 +27,7 @@ from app.workflows.digest.docgen_multimodal.lib.chapter_visual_context import (
     build_chapter_visual_context,
 )
 from app.workflows.digest.docgen.lib.unit_test_generation import generate_chapter_unit_test_markdown
-from app.workflows.digest.docgen.lib.unit_tests import ChapterUnitTestGenerationError
+from app.workflows.digest.docgen.lib.unit_tests import ChapterUnitTestGenerationError, MISSING_UNIT_TEST_WARNING
 from app.workflows.digest.docgen.lib.chapter_revision import critique_chapter
 from app.workflows.digest.docgen.lib.source_slices import build_priority_source_context
 from app.workflows.digest.docgen.lib.models import (
@@ -914,6 +914,7 @@ def build_generate_chapters_node(*, context: WorkflowContext):
                 fallback_used=True,
             )
         writer_markdown = ""
+        writer_stream_markdown = ""
         writer_attempt_count = 1
         stream_direct_last_at = 0.0
         stream_direct_last_len = 0
@@ -929,10 +930,11 @@ def build_generate_chapters_node(*, context: WorkflowContext):
 
         async def _publish_writer_stream_preview(accumulated_markdown: str) -> None:
             nonlocal stream_direct_last_at, stream_direct_last_len
-            nonlocal stream_persist_last_at, stream_persist_last_len, stream_progress_marked
+            nonlocal stream_persist_last_at, stream_persist_last_len, stream_progress_marked, writer_stream_markdown
             raw_markdown = str(accumulated_markdown or "").strip()
             if not raw_markdown:
                 return
+            writer_stream_markdown = raw_markdown
             now = perf_counter()
             current_len = len(raw_markdown)
             preview_markdown = _chapter_live_preview_markdown(raw_markdown, title=title)
@@ -990,6 +992,7 @@ def build_generate_chapters_node(*, context: WorkflowContext):
             chapter_contract=chapter_contract,
             evidence_items=evidence_items,
         )
+        unit_test_review_warnings: list[str] = []
         try:
             writer = DocGenWriterRuntime(traced_context)
             writer_result = await writer.run(
@@ -1003,7 +1006,6 @@ def build_generate_chapters_node(*, context: WorkflowContext):
             fallback_used = fallback_used or bool(writer_result.metadata.get("fallback_used", False))
             writer_markdown = ensure_chapter_heading(title, writer_result.content)
             writer_attempt_count += int(bool(writer_result.metadata.get("writer_no_content_reason")))
-            writer_attempt_count += int(bool(writer_result.metadata.get("writer_contract_repair_attempted")))
 
             execution_contract = dict(chapter_plan.get("execution_contract") or {})
             practice_quota = dict(execution_contract.get("practice_quota") or {})
@@ -1029,6 +1031,11 @@ def build_generate_chapters_node(*, context: WorkflowContext):
                     "max_items": chapter_end_max_items,
                 },
             )
+            async def call_unit_test_llm(*args, **kwargs):
+                nonlocal writer_attempt_count
+                writer_attempt_count += 1
+                return await traced_context.resolve_llm_caller()(*args, **kwargs)
+
             writer_markdown = await generate_chapter_unit_test_markdown(
                 chapter_index=task.chapter_index,
                 chapter_title=title,
@@ -1044,13 +1051,27 @@ def build_generate_chapters_node(*, context: WorkflowContext):
                     "quantity_constraints": execution_contract.get("quantity_constraints") or {},
                     "forbidden_scope": execution_contract.get("forbidden_scope") or [],
                 },
-                llm_caller=traced_context.resolve_llm_caller(),
+                llm_caller=call_unit_test_llm,
                 extra_metadata=traced_context.trace_metadata(
                     teaching_action="chapter_unit_test",
                     chapter_index=task.chapter_index,
                 ),
+                review_warnings=unit_test_review_warnings,
             )
-            writer_attempt_count += 2
+            if unit_test_review_warnings:
+                fallback_used = True
+                append_knowledge_build_recent_event(
+                    state["course_id"],
+                    requested_at=state["requested_at"],
+                    build_group_id=state.get("build_group_id") or None,
+                    event={
+                        "stage": "chapter_unit_test_review_deferred",
+                        "chapter_index": task.chapter_index,
+                        "title": title,
+                        "summary": unit_test_review_warnings[0],
+                        "created_at": utcnow(),
+                    },
+                )
             _publish_preview_delta(
                 _chapter_live_preview_markdown(writer_markdown, title=title),
                 status="drafting",
@@ -1068,7 +1089,11 @@ def build_generate_chapters_node(*, context: WorkflowContext):
         except DocGenWriterNoContentError as exc:
             await preview_persist_buffer.close()
             failure_summary = "章节写作没有生成可发布正文，已停止发布；不会使用模板兜底内容。"
-            failure_preview = f"# {title}\n\n{failure_summary}"
+            failure_preview = (
+                f"{_chapter_live_preview_markdown(writer_stream_markdown, title=title)}\n\n> [!WARNING]\n> {failure_summary}"
+                if writer_stream_markdown
+                else f"# {title}\n\n{failure_summary}"
+            )
             _publish_preview_delta(failure_preview, status="failed")
             upsert_knowledge_build_chapter_progress(
                 state["course_id"],
@@ -1094,8 +1119,8 @@ def build_generate_chapters_node(*, context: WorkflowContext):
                     "title": title,
                     "status": "failed",
                     "excerpt": failure_preview,
-                    "latest_headings": [],
-                    "word_count": 0,
+                    "latest_headings": extract_markdown_preview_headings(writer_stream_markdown),
+                    "word_count": count_words(writer_stream_markdown),
                     "source_count": len(source_details),
                 },
             )
@@ -1128,59 +1153,29 @@ def build_generate_chapters_node(*, context: WorkflowContext):
             await preview_persist_buffer.close()
             raise
         except ChapterUnitTestGenerationError as exc:
-            await preview_persist_buffer.close()
-            failure_summary = "章末测试没有生成有效的题答结构，本章已停止发布，避免展示错位或重复答案。"
-            failure_preview = f"# {title}\n\n{failure_summary}"
-            _publish_preview_delta(failure_preview, status="failed")
-            upsert_knowledge_build_chapter_progress(
-                state["course_id"],
-                requested_at=state["requested_at"],
-                build_group_id=state.get("build_group_id") or None,
-                chapter_progress={
-                    "chapter_index": task.chapter_index,
-                    "title": title,
-                    "status": "failed",
-                    "error": "unit_test_generation_failed",
-                },
-            )
-            upsert_knowledge_build_chapter_preview(
-                state["course_id"],
-                requested_at=state["requested_at"],
-                build_group_id=state.get("build_group_id") or None,
-                chapter_preview={
-                    "chapter_index": task.chapter_index,
-                    "title": title,
-                    "status": "failed",
-                    "excerpt": failure_preview,
-                    "latest_headings": [],
-                    "word_count": 0,
-                    "source_count": len(source_details),
-                },
-            )
+            # Keep the completed prose. The failed question set is not inserted;
+            # review may still repair it and publication will show a warning.
+            if not writer_markdown.strip():
+                await preview_persist_buffer.close()
+                raise
+            fallback_used = True
+            unit_test_review_warnings.append(MISSING_UNIT_TEST_WARNING)
             append_knowledge_build_recent_event(
                 state["course_id"],
                 requested_at=state["requested_at"],
                 build_group_id=state.get("build_group_id") or None,
                 event={
-                    "stage": "chapter_failed",
+                    "stage": "chapter_unit_test_deferred",
                     "chapter_index": task.chapter_index,
                     "title": title,
-                    "summary": failure_summary,
+                    "summary": MISSING_UNIT_TEST_WARNING,
                     "created_at": utcnow(),
                 },
             )
             await publish_docgen_progress(
-                context,
-                state=state,
-                stage="chapter_failed",
-                payload={
-                    "chapter_index": task.chapter_index,
-                    "title": title,
-                    "error": "unit_test_generation_failed",
-                    "message": str(exc)[:240],
-                },
+                context, state=state, stage="chapter_unit_test_deferred",
+                payload={"chapter_index": task.chapter_index, "title": title, "message": str(exc)[:240]},
             )
-            raise
         except Exception:
             await preview_persist_buffer.close()
             raise
@@ -1191,6 +1186,9 @@ def build_generate_chapters_node(*, context: WorkflowContext):
             source_count=len(source_details),
             min_word_count=task.min_word_count,
         )
+        quality.warnings.extend(unit_test_review_warnings)
+        if chapter_contract.get("brief_fallback_used"):
+            quality.warnings.append("构建提示：本章执行计划未能自动细化，题量等要求需要对照原方案核对。")
         evidence_ledger = mark_evidence_used(evidence_ledger, writer_markdown)
         claim_ledger, claim_evidence_map = align_claim_evidence(
             claim_ledger=claim_ledger,

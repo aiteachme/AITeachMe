@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from datetime import datetime, timezone
-
 import pytest
 
 from app.shared.infra.storage import build_course_storage_scope
@@ -15,7 +12,6 @@ from app.workflows.digest.docgen.lib.models import (
     ReviewAction,
     ReviewedChapterDraft,
 )
-from app.workflows.digest.docgen.lib.quantity_contracts import ChapterQuantityContractError
 from app.workflows.digest.docgen.lib.unit_tests import (
     ChapterUnitTestItem,
     ChapterUnitTestSet,
@@ -158,19 +154,16 @@ async def test_body_fix_may_precede_separate_correction_of_existing_wrong_type_q
 
 
 @pytest.mark.parametrize("explicit_quota", [True, False])
-def test_final_markdown_gate_rejects_type_drift_only_when_requested(explicit_quota):
+def test_final_markdown_warns_about_type_drift_only_when_requested(explicit_quota):
     kwargs = {
         "title": TITLE, "quantity_constraints": {"chapter_end_question_count": 9},
         "chapter_end_practice_plan": _plan() if explicit_quota else [],
     }
     markdown = _chapter(DRIFTED_TYPES).markdown
-    if explicit_quota:
-        with pytest.raises(ChapterQuantityContractError, match="应用迁移"):
-            publish._prepare_chapter_markdown(markdown, **kwargs)
-    else:
-        prepared = publish._prepare_chapter_markdown(markdown, **kwargs)
-        assert prepared.count("｜应用迁移｜") == 3
-        assert prepared.count("｜错因辨析｜") == 1
+    prepared = publish._prepare_chapter_markdown(markdown, **kwargs)
+    assert ("自动检查提示数量或题答格式" in prepared) is explicit_quota
+    assert prepared.count("｜应用迁移｜") == 3
+    assert prepared.count("｜错因辨析｜") == 1
 
 
 @pytest.mark.parametrize("multiline_header", [True, False])
@@ -204,40 +197,27 @@ def test_final_gate_honors_minimum_type_quota_when_other_groups_are_untyped(enou
         prepared = publish._prepare_chapter_markdown(_chapter(types).markdown, **kwargs)
         assert prepared.count("｜应用迁移｜") == 5
     else:
-        with pytest.raises(ChapterQuantityContractError, match="至少4题"):
-            publish._prepare_chapter_markdown(_chapter(types).markdown, **kwargs)
+        prepared = publish._prepare_chapter_markdown(_chapter(types).markdown, **kwargs)
+        assert "至少4题" in prepared and "[!WARNING]" in prepared
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("entrypoint", ["merge", "stage", "publish"])
-async def test_each_publication_entrypoint_validates_task_type_plan_before_writes(monkeypatch, entrypoint):
+async def test_staged_and_merged_docs_preserve_type_quota_warning(monkeypatch):
     scope = build_course_storage_scope(user_id="user-quota-test", course_id="course_quotatest001")
 
-    class NoWrites:
-        async def write_text(self, *_args, **_kwargs):
-            pytest.fail("A bad explicit type allocation reached a storage write")
+    writes = {}
+    class Store:
+        async def write_text(self, key, text):
+            writes[key] = text
 
-    @contextmanager
-    def read_session():
-        yield object()
-
-    monkeypatch.setattr(publish, "get_content_store", NoWrites)
-    monkeypatch.setattr(publish, "managed_session", read_session)
-    monkeypatch.setattr(publish.docgen_repo, "get_latest_version_no", lambda *_args: 0)
+    monkeypatch.setattr(publish, "get_content_store", Store)
+    monkeypatch.setattr(publish, "update_knowledge_build_status", lambda *args, **kwargs: None)
     metadata = dict(_task(), title=TITLE, markdown=_chapter(DRIFTED_TYPES).markdown)
-    with pytest.raises(ChapterQuantityContractError, match="应用迁移"):
-        if entrypoint == "merge":
-            publish.build_merged_markdown([metadata])
-        elif entrypoint == "stage":
-            await publish.stage_knowledge_docs(
-                course_id=scope.course_id, chapter_metadatas=[metadata], course_scope=scope,
-            )
-        else:
-            publish.publish_staged_knowledge_docs(
-                course_id=scope.course_id, build_group_id="group-quota-test", publish_token="quota-test",
-                chapter_metadatas=[metadata], chapter_assignments=[], document_context={},
-                cover_markdown=None, user_prompt="test", requested_at=datetime.now(timezone.utc), course_scope=scope,
-            )
+    merged = publish.build_merged_markdown([metadata])
+    staged = await publish.stage_knowledge_docs(course_id=scope.course_id, chapter_metadatas=[metadata], course_scope=scope)
+    assert "应用迁移" in merged and "[!WARNING]" in merged
+    assert "[!WARNING]" in staged.merged_markdown
+    assert any("[!WARNING]" in text for text in writes.values())
 
 
 def test_task_type_plan_survives_source_metadata_to_real_publication_gate():
@@ -245,8 +225,8 @@ def test_task_type_plan_survives_source_metadata_to_real_publication_gate():
     task = ChapterGenerationTask.model_validate(_task())
     metadata = _chapter_metadata(chapter, digest_mode="sprint", task=task)
     assert metadata["chapter_end_practice_plan"] == task.chapter_end_practice_plan
-    with pytest.raises(ChapterQuantityContractError, match="应用迁移"):
-        publish.build_merged_markdown([metadata])
+    prepared = publish.build_merged_markdown([metadata])
+    assert "[!WARNING]" in prepared and "应用迁移" in prepared
 
 
 def test_metadata_without_task_preserves_legacy_untyped_publication():

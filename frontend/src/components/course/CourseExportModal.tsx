@@ -66,12 +66,12 @@ export function CourseExportModal({ courseId, onClose }: CourseExportModalProps)
       {
         key: "include_raw_markdowns" as const,
         title: "资料解析缓存",
-        description: "资料记录、解析 Markdown 字段与检索切片",
+        description: "资料记录、解析正文、图片与检索切片，不含原始上传文件",
       },
       {
         key: "include_knowledge_docs" as const,
         title: "知识文档与构建计划",
-        description: "章节正文、封面与已确认构建方案",
+        description: "章节正文、封面与已确认方案；方案可能包含学习目标等个人输入",
       },
       {
         key: "include_exam_history" as const,
@@ -81,12 +81,12 @@ export function CourseExportModal({ courseId, onClose }: CourseExportModalProps)
       {
         key: "include_chat_history" as const,
         title: "对话记录",
-        description: "课程内历史会话与消息",
+        description: "课程内历史会话与消息，可能包含方案和诊断信息",
       },
       {
         key: "include_profile" as const,
         title: "学习画像",
-        description: "知识点掌握度与复习状态",
+        description: "课程画像、知识点掌握度与复习状态；同时关闭对话和画像时移除方案中的诊断答案",
       },
     ],
     [],

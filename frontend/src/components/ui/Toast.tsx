@@ -129,7 +129,7 @@ function ToastCard({
         </p>
         {item.description ? (
           <p
-            className={`mt-0.5 min-w-0 whitespace-pre-wrap break-words text-xs leading-4 [overflow-wrap:anywhere] ${variant.description}`}
+            className={`mt-0.5 max-h-[50vh] min-w-0 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-4 [overflow-wrap:anywhere] ${variant.description}`}
           >
             {item.description}
           </p>

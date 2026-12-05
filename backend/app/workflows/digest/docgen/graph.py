@@ -27,6 +27,7 @@ from app.workflows.digest.common.events import (
 from app.workflows.digest.common.metrics import build_token_summary
 from app.workflows.digest.common.node_tracing import named_route, node_metadata, traced_digest_node
 from app.workflows.digest.docgen.lib.reporting import build_docgen_lane_summary
+from app.workflows.digest.docgen.lib.checkpoints import checkpointed_node
 from app.workflows.digest.docgen.nodes.assemble_chapter_tasks import (
     build_assemble_chapter_tasks_node,
 )
@@ -647,7 +648,9 @@ def build_docgen_graph(*, context: WorkflowContext) -> StateGraph:
         _trace_docgen_node(
             trace,
             NODE_PREPARE_GLOBAL_SEED,
-            build_prepare_global_seed_node(context=context),
+            checkpointed_node(
+                context=context, node=NODE_PREPARE_GLOBAL_SEED, handler=build_prepare_global_seed_node(context=context),
+            ),
             timing_field="prepare_ms",
         ),
         metadata=_langgraph_node_metadata(NODE_PREPARE_GLOBAL_SEED),
@@ -687,7 +690,7 @@ def build_docgen_graph(*, context: WorkflowContext) -> StateGraph:
         _trace_docgen_node(
             trace,
             NODE_BUILD_DOCUMENT_BACKBONE,
-            build_document_backbone_node(context=context),
+            checkpointed_node(context=context, node=NODE_BUILD_DOCUMENT_BACKBONE, handler=build_document_backbone_node(context=context)),
             timing_field="backbone_ms",
         ),
         metadata=_langgraph_node_metadata(NODE_BUILD_DOCUMENT_BACKBONE),
@@ -697,7 +700,7 @@ def build_docgen_graph(*, context: WorkflowContext) -> StateGraph:
         _trace_docgen_node(
             trace,
             NODE_BUILD_CHAPTER_BRIEF,
-            build_chapter_execution_briefs_node(context=context),
+            checkpointed_node(context=context, node=NODE_BUILD_CHAPTER_BRIEF, handler=build_chapter_execution_briefs_node(context=context)),
         ),
         metadata=_langgraph_node_metadata(NODE_BUILD_CHAPTER_BRIEF),
     )
@@ -713,7 +716,7 @@ def build_docgen_graph(*, context: WorkflowContext) -> StateGraph:
     )
     workflow.add_node(
         NODE_GENERATE_CHAPTERS,
-        _trace_docgen_node(trace, NODE_GENERATE_CHAPTERS, build_generate_chapters_node(context=context)),
+        _trace_docgen_node(trace, NODE_GENERATE_CHAPTERS, checkpointed_node(context=context, node=NODE_GENERATE_CHAPTERS, handler=build_generate_chapters_node(context=context))),
         metadata=_langgraph_node_metadata(NODE_GENERATE_CHAPTERS),
     )
     workflow.add_node(
@@ -1145,6 +1148,8 @@ async def run_docgen_workflow(
     confirmed_plan_id: str | None = None,
     digest_mode: str | None = None,
     model_override: str | None = None,
+    resume_checkpoint_id: str | None = None,
+    resume_build: bool = False,
 ) -> WorkflowResult[DocGenState]:
     """运行一次 DocGen LangGraph。
 
@@ -1171,6 +1176,9 @@ async def run_docgen_workflow(
             "confirmed_plan_id": confirmed_plan_id or "",
             "digest_mode": digest_mode or "",
             "model_override": resolved_model_override,
+            "user_id": user_id or "",
+            "resume_checkpoint_id": resume_checkpoint_id or "",
+            "resume_build": resume_build,
             "max_concurrency": get_llm_concurrency_limit(),
         },
     )

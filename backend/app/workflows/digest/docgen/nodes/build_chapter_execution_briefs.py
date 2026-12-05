@@ -12,6 +12,7 @@ from app.workflows.digest.docgen.lib.chapter_execution_brief import (
     build_chapter_execution_brief,
 )
 from app.workflows.digest.docgen.lib.models import (
+    ChapterExecutionBrief,
     ChapterGenerationTaskSeed,
     DocGenContext,
     DocumentBackbone,
@@ -99,41 +100,50 @@ def build_chapter_execution_briefs_node(*, context: WorkflowContext):
                 "title": task_seed.enhanced_title or task_seed.confirmed_title,
             },
         )
-        try:
-            brief = await build_chapter_execution_brief(
-                course_name=docgen_context.course_name or str(state.get("course_name") or ""),
-                digest_mode=docgen_context.digest_mode or str(state.get("digest_mode") or "systematic"),
-                chapter=task_seed.model_dump(mode="json"),
-                locked_title=task_seed.enhanced_title or task_seed.confirmed_title,
-                intent_core=dict(state.get("intent_core") or {}),
-                glossary_terms=glossary_terms,
-                claim_targets=claim_targets,
-                confusion_targets=confusion_targets,
-                source_slices=[item.model_dump(mode="json") for item in task_seed.source_slices],
-                evidence_items=_evidence_for_chapter(
-                    evidence_units,
-                    chapter_index=task_seed.chapter_index,
-                ),
-                user_prompt=docgen_context.user_prompt,
-                plan=docgen_context.plan,
-                docgen_history_brief=docgen_context.docgen_history_brief,
-                learner_profile_text=str(state.get("learner_profile_text") or docgen_context.learner_profile_text),
-                total_chapters=int(state.get("total_chapters") or 1),
-                extra_metadata={
-                    "build_session_id": state.get("build_session_id") or "",
-                    "planner_session_id": state.get("planner_session_id") or "",
-                    "confirmed_plan_id": state.get("confirmed_plan_id") or "",
-                },
-            )
-        except ChapterExecutionBriefError:
-            return {
-                "chapter_execution_brief_errors": [{
-                    "chapter_index": task_seed.chapter_index,
-                    "reason": "执行计划生成失败，已停止构建以避免遗漏已确认的题量等要求。请重试构建。",
-                }],
-                "chapter_prepare_ms": int((perf_counter() - started_at) * 1000),
-                "llm_calls_total": 1,
-            }
+        brief_args = {
+            "course_name": docgen_context.course_name or str(state.get("course_name") or ""),
+            "digest_mode": docgen_context.digest_mode or str(state.get("digest_mode") or "systematic"),
+            "chapter": task_seed.model_dump(mode="json"),
+            "locked_title": task_seed.enhanced_title or task_seed.confirmed_title,
+            "intent_core": dict(state.get("intent_core") or {}),
+            "glossary_terms": glossary_terms,
+            "claim_targets": claim_targets,
+            "confusion_targets": confusion_targets,
+            "source_slices": [item.model_dump(mode="json") for item in task_seed.source_slices],
+            "evidence_items": _evidence_for_chapter(evidence_units, chapter_index=task_seed.chapter_index),
+            "user_prompt": docgen_context.user_prompt,
+            "plan": docgen_context.plan,
+            "docgen_history_brief": docgen_context.docgen_history_brief,
+            "learner_profile_text": str(state.get("learner_profile_text") or docgen_context.learner_profile_text),
+            "total_chapters": int(state.get("total_chapters") or 1),
+        }
+        for attempt in (1, 2):
+            try:
+                brief = await build_chapter_execution_brief(
+                    **brief_args,
+                    extra_metadata={
+                        "build_session_id": state.get("build_session_id") or "",
+                        "planner_session_id": state.get("planner_session_id") or "",
+                        "confirmed_plan_id": state.get("confirmed_plan_id") or "",
+                        "chapter_brief_attempt": attempt,
+                    },
+                )
+                break
+            except ChapterExecutionBriefError:
+                if attempt == 2:
+                    brief = ChapterExecutionBrief(
+                        chapter_index=task_seed.chapter_index,
+                        retrieval_queries=list(task_seed.retrieval_queries),
+                        plan_mismatch_warnings=["执行计划未能自动细化，题量等要求需要对照原方案核对。"],
+                        fallback_used=True,
+                    )
+                    break
+                await publish_docgen_progress(
+                    context,
+                    state=state,
+                    stage="chapter_execution_brief_retrying",
+                    payload={"chapter_index": task_seed.chapter_index, "attempt": attempt + 1},
+                )
 
         elapsed_ms = int((perf_counter() - started_at) * 1000)
         title = task_seed.enhanced_title or task_seed.confirmed_title
@@ -168,7 +178,7 @@ def build_chapter_execution_briefs_node(*, context: WorkflowContext):
         return {
             "chapter_execution_brief_items": [brief.model_dump(mode="json")],
             "chapter_prepare_ms": elapsed_ms,
-            "llm_calls_total": 1,
+            "llm_calls_total": attempt,
         }
 
     return build_chapter_execution_briefs_node_impl

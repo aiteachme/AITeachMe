@@ -21,6 +21,7 @@ from app.workflows.digest.docgen.lib.models import (
     PracticeManifest,
 )
 from app.workflows.digest.docgen.lib.presentation_policy import normalize_docgen_presentation
+from app.workflows.digest.docgen.lib.unit_tests import normalize_unit_test_callouts
 
 _MERMAID_FENCE_RE = re.compile(
     r"(?im)^\s*```\s*(?:mermaid|mindmap|graph|flowchart|sequenceDiagram|classDiagram|"
@@ -101,7 +102,7 @@ async def enhance_chapter_draft(
     """
 
     markdown = normalize_docgen_presentation(
-        draft.markdown,
+        normalize_unit_test_callouts(draft.markdown),
         digest_mode=digest_mode,
         title=draft.title,
         focus_items=[
@@ -165,6 +166,7 @@ async def enhance_chapter_draft(
     questions: list[dict] = []
     markdown = normalize_docgen_presentation(markdown, digest_mode=digest_mode, title=draft.title)
     markdown = validate_latex(markdown)
+    markdown = normalize_unit_test_callouts(markdown)
     markdown = _sanitize_public_doc_terms(markdown)
     enhanced = EnhancedChapterDraft(
         chapter_index=draft.chapter_index,

@@ -128,31 +128,31 @@ def _find_heading_section(markdown: str, *, anchor: str, chapter_title: str) -> 
     normalized_title = _normalize_anchor(chapter_title)
     if not normalized_anchor or (anchor_heading is None and normalized_anchor == normalized_title):
         return None
-    lines = str(markdown or "").splitlines(keepends=True)
-    offsets: list[int] = []
-    cursor = 0
-    for line in lines:
-        offsets.append(cursor)
-        cursor += len(line)
-    for index, line in enumerate(lines):
-        match = _heading_match(line)
-        if match is None:
+    offset = 0
+    start: int | None = None
+    section_level = 0
+    fence_state: tuple[str, int] | None = None
+    for line in str(markdown or "").splitlines(keepends=True):
+        line_offset = offset
+        offset += len(line)
+        fence_state, is_fence_boundary = _advance_fence_state(line, fence_state)
+        heading = None if is_fence_boundary or fence_state is not None else _heading_match(line)
+        if heading is None:
             continue
-        heading_title = _normalize_anchor(match.group("title"))
-        level = len(match.group("marks"))
+        level = len(heading.group("marks"))
+        if start is not None:
+            if level <= section_level:
+                return start, line_offset
+            continue
+        heading_title = _normalize_anchor(heading.group("title"))
         if anchor_heading is not None:
-            if level != len(anchor_heading.group("marks")) or heading_title != normalized_anchor:
-                continue
-        elif normalized_anchor not in heading_title and heading_title not in normalized_anchor:
-            continue
-        end_index = len(lines)
-        for next_index in range(index + 1, len(lines)):
-            next_match = _heading_match(lines[next_index])
-            if next_match is not None and len(next_match.group("marks")) <= level:
-                end_index = next_index
-                break
-        return offsets[index], offsets[end_index] if end_index < len(offsets) else len(markdown)
-    return None
+            matches = level == len(anchor_heading.group("marks")) and heading_title == normalized_anchor
+        else:
+            matches = normalized_anchor in heading_title or heading_title in normalized_anchor
+        if matches:
+            start = line_offset
+            section_level = level
+    return (start, offset) if start is not None else None
 
 
 def _patch_context_for_action(chapter: ReviewedChapterDraft, action: ReviewAction) -> str:
@@ -243,10 +243,6 @@ def _is_unit_test_action(action: ReviewAction) -> bool:
     # A body edit can mention preserving tests without targeting that module.
     anchor = str(action.target_anchor or "").strip().strip("`").lstrip("#").strip()
     return anchor == "单元测试" or bool(re.fullmatch(r"review_ch\d+_unit_test", action.action_id))
-
-
-def _is_length_contract_action(action: ReviewAction) -> bool:
-    return str(action.action_id or "").endswith("_section_length")
 
 
 def _local_patch_char_limit(markdown: str, *, unit_test_patch: bool) -> int:
@@ -1169,12 +1165,12 @@ async def repair_or_route_review_actions(
             recorded_actions = [
                 indexed_action
                 for indexed_action in regular_llm_actions
-                if indexed_action[1].severity != "error" and not _is_length_contract_action(indexed_action[1])
+                if indexed_action[1].severity != "error"
             ]
             regular_llm_actions = [
                 indexed_action
                 for indexed_action in regular_llm_actions
-                if indexed_action[1].severity == "error" or _is_length_contract_action(indexed_action[1])
+                if indexed_action[1].severity == "error"
             ]
             for action_index, action in recorded_actions:
                 updated_action = action.model_copy(update={"status": "recorded"})
